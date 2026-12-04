@@ -65,6 +65,20 @@ function DictationOverlayInner() {
   // Custom build: automatic upstream updates disabled so customizations are preserved
   const updateAvailable = false;
 
+  // Track overlay visibility so hidden overlay pauses idle CSS animations
+  const [overlayVisible, setOverlayVisible] = useState(true);
+  useEffect(() => {
+    getSetting<boolean>("showOverlay")
+      .then((val) => {
+        if (typeof val === "boolean") setOverlayVisible(val);
+      })
+      .catch(() => {});
+    const unlisten = listen<boolean>("overlay-visibility", (event) => {
+      setOverlayVisible(event.payload);
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
+
   // Suspend hotkey while settings window is capturing a new shortcut
   const [hotkeyCapturing, setHotkeyCapturing] = useState(false);
   useEffect(() => {
@@ -181,7 +195,7 @@ function DictationOverlayInner() {
           onPointerMove={handleButtonPointerMove}
           onPointerUp={handleButtonPointerUp}
           disabled={isProcessing}
-          style={!isRecording && !isProcessing ? { animation: "breathe 3s ease-in-out infinite" } : undefined}
+          style={overlayVisible && !isRecording && !isProcessing ? { animation: "breathe 3s ease-in-out infinite" } : undefined}
           className={`relative w-12 h-12 rounded-full border-2 transition-all duration-200 ${
             isProcessing
               ? "bg-surface-1 border-border-subtle cursor-wait shadow-md shadow-black/40"

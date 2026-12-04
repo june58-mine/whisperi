@@ -7,7 +7,7 @@ pub(crate) mod http;
 mod reasoning;
 pub mod transcription;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri_plugin_store::StoreExt;
@@ -45,7 +45,13 @@ fn save_show_overlay(app: &tauri::AppHandle, visible: bool) {
 /// This subclasses the window proc to intercept WM_GETMINMAXINFO and set our own minimum.
 /// Automatically adjusts for DPI changes.
 #[cfg(windows)]
-fn override_min_window_size(window: &tauri::WebviewWindow, logical_w: i32, logical_h: i32) {
+fn override_min_window_size(
+    window: &tauri::WebviewWindow,
+    logical_w: i32,
+    logical_h: i32,
+    hotkey_manager: hotkey::HotkeyManager,
+) {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
     use windows::Win32::Foundation::*;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -54,9 +60,11 @@ fn override_min_window_size(window: &tauri::WebviewWindow, logical_w: i32, logic
     static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static MIN_W: AtomicI32 = AtomicI32::new(0);
     static MIN_H: AtomicI32 = AtomicI32::new(0);
+    static HOTKEY_MGR: OnceLock<hotkey::HotkeyManager> = OnceLock::new();
 
     MIN_W.store(logical_w, Ordering::Relaxed);
     MIN_H.store(logical_h, Ordering::Relaxed);
+    let _ = HOTKEY_MGR.set(hotkey_manager);
 
     /// Force DWM to recreate the transparent layered window surface.
     /// A hide+show cycle is needed because SetWindowPos alone doesn't
@@ -80,6 +88,12 @@ fn override_min_window_size(window: &tauri::WebviewWindow, logical_w: i32, logic
         }
     }
 
+    fn refresh_hook() {
+        if let Some(mgr) = HOTKEY_MGR.get() {
+            mgr.reinstall_hook();
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -95,28 +109,47 @@ fn override_min_window_size(window: &tauri::WebviewWindow, logical_w: i32, logic
             return LRESULT(0);
         }
 
-        // After sleep/wake the compositor drops the transparent window surface.
+        // After sleep/wake the compositor drops the transparent window surface
+        // and Windows may silently drop low-level keyboard hooks.
+        const PBT_APMRESUMESUSPEND: usize = 0x0007;
         const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
-        if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC {
+        if msg == WM_POWERBROADCAST
+            && (wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND)
+        {
             unsafe { refresh_transparent_overlay(hwnd) };
+            refresh_hook();
         }
 
         // Monitor turned back on after power-saving blanked the display.
         if msg == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_MONITORPOWER as usize && lparam.0 == -1
         {
             unsafe { refresh_transparent_overlay(hwnd) };
+            refresh_hook();
         }
 
-        // Session unlock (Win+L → log back in) or remote reconnect.
+        // Session unlock (Win+L → log back in) or console/remote session connect/disconnect.
         const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+        const WTS_CONSOLE_CONNECT: usize = 0x1;
+        const WTS_REMOTE_CONNECT: usize = 0x3;
+        const WTS_REMOTE_DISCONNECT: usize = 0x4;
         const WTS_SESSION_UNLOCK: usize = 0x8;
-        if msg == WM_WTSSESSION_CHANGE && wparam.0 == WTS_SESSION_UNLOCK {
+        if msg == WM_WTSSESSION_CHANGE
+            && matches!(
+                wparam.0,
+                WTS_CONSOLE_CONNECT
+                    | WTS_REMOTE_CONNECT
+                    | WTS_REMOTE_DISCONNECT
+                    | WTS_SESSION_UNLOCK
+            )
+        {
             unsafe { refresh_transparent_overlay(hwnd) };
+            refresh_hook();
         }
 
         // Display settings changed (resolution, monitor connected/disconnected).
         if msg == WM_DISPLAYCHANGE {
             unsafe { refresh_transparent_overlay(hwnd) };
+            refresh_hook();
         }
 
         let old: WNDPROC = unsafe { std::mem::transmute(OLD_WNDPROC.load(Ordering::Relaxed)) };
@@ -142,7 +175,6 @@ pub fn run() {
     colored::control::set_override(true);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -157,6 +189,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            app.state::<hotkey::HotkeyManager>().reinstall_hook();
             // Focus overlay when shown, or open settings if overlay is hidden
             let target = if read_show_overlay(app) { "main" } else { "settings" };
             if let Some(window) = app.get_webview_window(target) {
@@ -202,7 +235,7 @@ pub fn run() {
             if let Some(shortcut) = read_dictation_key(&app_handle) {
                 hotkey_manager.configure(&shortcut, true);
             }
-            app.manage(hotkey_manager);
+            app.manage(hotkey_manager.clone());
 
             let show_overlay = read_show_overlay(&app_handle);
 
@@ -212,7 +245,7 @@ pub fn run() {
                 // mixed-DPI window-state entry to override the configured 100x100 size.
                 let _ = main_window.restore_state(StateFlags::POSITION);
                 #[cfg(windows)]
-                override_min_window_size(&main_window, 100, 100);
+                override_min_window_size(&main_window, 100, 100, hotkey_manager);
                 if show_overlay {
                     let _ = main_window.show();
                 } else {
@@ -246,6 +279,7 @@ pub fn run() {
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => {
+                        app.state::<hotkey::HotkeyManager>().reinstall_hook();
                         if let Some(window) = app.get_webview_window("main") {
                             let visible = window.is_visible().unwrap_or(false);
                             let next_visible = !visible;
@@ -257,9 +291,11 @@ pub fn run() {
                             }
                             let _ = show.set_checked(next_visible);
                             save_show_overlay(app, next_visible);
+                            let _ = app.emit("overlay-visibility", next_visible);
                         }
                     }
                     "settings" => {
+                        app.state::<hotkey::HotkeyManager>().reinstall_hook();
                         if let Some(window) = app.get_webview_window("settings") {
                             let _ = window.show();
                             let _ = window.set_focus();

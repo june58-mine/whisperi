@@ -8,6 +8,7 @@ pub fn quit_app(app: tauri::AppHandle) {
 #[tauri::command]
 pub fn show_settings(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
+    app.state::<crate::hotkey::HotkeyManager>().reinstall_hook();
     let window = app
         .get_webview_window("settings")
         .ok_or("Settings window not found")?;

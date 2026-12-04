@@ -132,11 +132,21 @@ function isDictionaryEcho(
 
 export function useLiveDictation({ onToast }: Options = {}) {
   const [phase, setPhase] = useState<LivePhase>("idle");
+  const phaseRef = useRef<LivePhase>("idle");
   const [audioLevel, setAudioLevel] = useState(0);
 
   const sessionIdRef = useRef<number | null>(null);
   const targetHwndRef = useRef<number | null>(null);
   const recordingStartRef = useRef<number | null>(null);
+  const startInFlightRef = useRef(false);
+  const pendingStopRef = useRef(false);
+  const pendingCancelRef = useRef(false);
+  const stopInFlightRef = useRef(false);
+
+  const setPhaseSync = useCallback((next: LivePhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
   const accumulatedRawRef = useRef<string>("");
   const totalCharsTypedRef = useRef<number>(0);
   /** Per-focus-target record of what was live-typed, in order. Lets the
@@ -271,7 +281,7 @@ export function useLiveDictation({ onToast }: Options = {}) {
           variant: "destructive",
         });
         void showSettings();
-        setPhase("idle");
+        setPhaseSync("idle");
         void cleanupAfterRemoteEnd();
       });
       // If the WS task exits cleanly (server-side close, soft-flush completed) without
@@ -295,7 +305,9 @@ export function useLiveDictation({ onToast }: Options = {}) {
         // must not tear down a freshly-started one.
         if (sessionIdRef.current === null || closedId !== sessionIdRef.current)
           return;
-        setPhase((p) => (p === "recording" ? "idle" : p));
+        if (phaseRef.current === "recording") {
+          setPhaseSync("idle");
+        }
         void cleanupAfterRemoteEnd();
       });
       // Live mode shares cpal with Standard mode — subscribe to audio-level
@@ -318,7 +330,7 @@ export function useLiveDictation({ onToast }: Options = {}) {
           description: error,
           variant: "destructive",
         });
-        setPhase("idle");
+        setPhaseSync("idle");
         void cleanupAfterRemoteEnd();
       });
       if (!cancelled) {
@@ -343,198 +355,13 @@ export function useLiveDictation({ onToast }: Options = {}) {
       unlistenRef.current.forEach((fn) => fn());
       unlistenRef.current = [];
     };
-  }, [onToast]);
+  }, [onToast, setPhaseSync]);
 
-  const start = useCallback(
-    async (deviceId?: string) => {
-      console.log("[Live] start() invoked, current phase =", phase);
-      if (phase !== "idle") {
-        console.log("[Live] start: phase != idle, ignoring");
-        return;
-      }
-      sessionErrorRef.current = null;
-      accumulatedRawRef.current = "";
-      totalCharsTypedRef.current = 0;
-      typedSegmentsRef.current = [];
-      // Clear any previous error so the readiness banner doesn't show stale info.
-      await setSetting("liveLastError", "").catch(() => {});
-
-      // Persist + escalate on any failure path. The readiness banner watches
-      // `liveLastError` and shows it prominently — guarantees visibility even
-      // when Windows silently drops OS notifications.
-      const fail = async (title: string, description: string) => {
-        console.warn("[Live] start failed:", title, "—", description);
-        await setSetting("liveLastError", `${title}: ${description}`).catch(() => {});
-        onToast?.({ title, description, variant: "destructive" });
-        void showSettings();
-      };
-      const escalate = fail;
-
-      const provider = await getSetting<string>("liveTranscriptionProvider");
-      if (!provider) {
-        escalate(
-          "Live provider required",
-          "Open Settings → Transcription to pick a Live provider.",
-        );
-        return;
-      }
-      const apiKey = await getApiKey(provider);
-      if (!apiKey) {
-        escalate(
-          "API key required",
-          `Open Settings → Transcription to set the ${providerDisplayName(provider)} API key.`,
-        );
-        return;
-      }
-      const language = await resolveLiveLanguage();
-
-      // Consent check (settings flag per provider)
-      const consentKey = `liveConsent.${provider}`;
-      const consented = await getSetting<boolean>(consentKey);
-      if (!consented) {
-        escalate(
-          "Consent required",
-          `Open Settings → Transcription and confirm Live mode consent for ${providerDisplayName(provider)}.`,
-        );
-        return;
-      }
-
-      // Build dictionary for echo guard
-      const [dict, agentName, agentAliases] = await Promise.all([
-        getCustomDictionary(),
-        getAgentName(),
-        getAgentAliases(),
-      ]);
-      const transcriptionDict = buildTranscriptionDictionary(
-        dict,
-        agentName,
-        agentAliases,
-      );
-      dictionaryRef.current = transcriptionDict;
-      dictionaryEntriesRef.current = dict;
-      protectedTermsRef.current = [
-        agentName,
-        ...agentAliases,
-        ...protectedDictionaryTerms(dict),
-      ];
-
-      // Snapshot foreground HWND BEFORE starting cpal (so overlay focus doesn't poison the snapshot)
-      const hwnd = await getForegroundWindow();
-      targetHwndRef.current = hwnd;
-      const targetClass = await getForegroundWindowClass();
-
-      // Pre-flight is done. Show recording UI IMMEDIATELY for snappy feedback.
-      // The slow cpal+WS work runs in the background. On failure we roll the
-      // phase back to idle.
-      recordingStartRef.current = performance.now();
-      setPhase("recording");
-      console.log("[Live] starting cpal recording, deviceId =", deviceId);
-      try {
-        await apiStartRecording(deviceId);
-        console.log("[Live] cpal started");
-        void clearMicWarning();
-      } catch (e) {
-        recordingStartRef.current = null;
-        setPhase("idle");
-        const warning = await classifyStartFailure(deviceId);
-        if (warning) {
-          await surfaceMicWarning(warning);
-        } else {
-          await fail("Failed to start recording", String(e));
-        }
-        return;
-      }
-
-      // Resolve a valid streaming model. Pull from setting; if it's empty or
-      // points at a model that's no longer streaming-capable in our registry,
-      // pick the first streaming model for the active provider and persist it
-      // so the readiness banner and pre-flight stay consistent.
-      const persistedModel =
-        (await getSetting<string>("liveTranscriptionModel")) ?? "";
-      const streamingProvider = (
-        modelRegistry.transcriptionProviders as RegistryProvider[]
-      ).find((p) => p.id === provider);
-      const streamingModels =
-        streamingProvider?.models.filter((m) => m.streaming === true) ?? [];
-      const modelIsValid = streamingModels.some(
-        (m) => m.id === persistedModel,
-      );
-      const model =
-        modelIsValid && persistedModel
-          ? persistedModel
-          : streamingModels[0]?.id ?? "";
-      if (model !== persistedModel) {
-        console.warn(
-          "[Live] persisted model invalid/empty, switching to",
-          model,
-        );
-        await setSetting("liveTranscriptionModel", model);
-      }
-
-      // language === "auto" or null → the Rust adapter omits the field from
-      // session.update, letting the provider auto-detect from audio.
-      const sessionLanguage =
-        !language || language === "auto" ? null : language;
-      console.log(
-        "[Live] opening WS session: provider =",
-        provider,
-        "model =",
-        model,
-        "language =",
-        sessionLanguage,
-      );
-      let sid: number;
-      try {
-        sid = await startLiveSession({
-          providerId: provider,
-          model,
-          language: sessionLanguage,
-          dictionary: transcriptionDict,
-          apiKey,
-          expectedHwnd: hwnd,
-        });
-      } catch (e) {
-        await apiStopRecording().catch(() => {});
-        setPhase("idle");
-        await fail("Failed to open Live session", String(e));
-        return;
-      }
-
-      sessionIdRef.current = sid;
-      console.log("[Live] WS session opened, session_id =", sid);
-
-      try {
-        const soundEnabled = await getSetting<boolean>("soundEnabled");
-        if (soundEnabled !== false) playStartSound();
-      } catch (e) {
-        console.warn("[Live] start sound failed:", e);
-      }
-
-      // Notifications are optional. A plugin/permission failure must never tear
-      // down the UI while leaving the already-open WebSocket session alive.
-      try {
-        const permitted =
-          (await isPermissionGranted()) ||
-          (await requestPermission()) === "granted";
-        if (permitted) {
-          await sendNotification({
-            title: "Live mode active",
-            body: targetClass
-              ? `Typing into ${targetClass}`
-              : "Typing into the focused window",
-          });
-        }
-      } catch (e) {
-        console.warn("[Live] notification failed:", e);
-      }
-    },
-    [phase, onToast],
-  );
-
-  const stop = useCallback(async () => {
-    if (phase !== "recording") return;
+  const runStop = useCallback(async () => {
+    if (phaseRef.current !== "recording" || stopInFlightRef.current) return;
+    stopInFlightRef.current = true;
     console.log("[Live] stop() invoked");
-    setPhase("polishing");
+    setPhaseSync("polishing");
     const durationMs =
       recordingStartRef.current !== null
         ? Math.round(performance.now() - recordingStartRef.current)
@@ -744,25 +571,270 @@ export function useLiveDictation({ onToast }: Options = {}) {
       // keeps the hotkey/click responsive across sessions. Also clear
       // sessionIdRef as a safety net in case an early throw skipped the
       // post-drain null above (the happy path already cleared it).
+      stopInFlightRef.current = false;
       sessionIdRef.current = null;
-      setPhase("idle");
+      setPhaseSync("idle");
       setAudioLevel(0);
     }
-  }, [phase, onToast]);
+  }, [onToast, setPhaseSync]);
+
+  const start = useCallback(
+    async (deviceId?: string) => {
+      console.log("[Live] start() invoked, current phase =", phaseRef.current);
+      if (phaseRef.current !== "idle" || startInFlightRef.current || stopInFlightRef.current) {
+        console.log("[Live] start: busy or phase != idle, ignoring");
+        return;
+      }
+      startInFlightRef.current = true;
+      pendingStopRef.current = false;
+      pendingCancelRef.current = false;
+      sessionErrorRef.current = null;
+      accumulatedRawRef.current = "";
+      totalCharsTypedRef.current = 0;
+      typedSegmentsRef.current = [];
+
+      const abortedBeforeMic = () => pendingCancelRef.current || pendingStopRef.current;
+      try {
+        // Clear any previous error so the readiness banner doesn't show stale info.
+        await setSetting("liveLastError", "").catch(() => {});
+
+        // Persist + escalate on any failure path. The readiness banner watches
+        // `liveLastError` and shows it prominently — guarantees visibility even
+        // when Windows silently drops OS notifications.
+        const fail = async (title: string, description: string) => {
+          console.warn("[Live] start failed:", title, "—", description);
+          await setSetting("liveLastError", `${title}: ${description}`).catch(() => {});
+          onToast?.({ title, description, variant: "destructive" });
+          void showSettings();
+        };
+        const escalate = fail;
+
+        const provider = await getSetting<string>("liveTranscriptionProvider");
+        if (!provider) {
+          await escalate(
+            "Live provider required",
+            "Open Settings → Transcription to pick a Live provider.",
+          );
+          return;
+        }
+        const apiKey = await getApiKey(provider);
+        if (!apiKey) {
+          await escalate(
+            "API key required",
+            `Open Settings → Transcription to set the ${providerDisplayName(provider)} API key.`,
+          );
+          return;
+        }
+        const language = await resolveLiveLanguage();
+
+        // Consent check (settings flag per provider)
+        const consentKey = `liveConsent.${provider}`;
+        const consented = await getSetting<boolean>(consentKey);
+        if (!consented) {
+          await escalate(
+            "Consent required",
+            `Open Settings → Transcription and confirm Live mode consent for ${providerDisplayName(provider)}.`,
+          );
+          return;
+        }
+
+        // Build dictionary for echo guard
+        const [dict, agentName, agentAliases] = await Promise.all([
+          getCustomDictionary(),
+          getAgentName(),
+          getAgentAliases(),
+        ]);
+        const transcriptionDict = buildTranscriptionDictionary(
+          dict,
+          agentName,
+          agentAliases,
+        );
+        dictionaryRef.current = transcriptionDict;
+        dictionaryEntriesRef.current = dict;
+        protectedTermsRef.current = [
+          agentName,
+          ...agentAliases,
+          ...protectedDictionaryTerms(dict),
+        ];
+
+        // Snapshot foreground HWND BEFORE starting cpal (so overlay focus doesn't poison the snapshot)
+        const hwnd = await getForegroundWindow();
+        targetHwndRef.current = hwnd;
+        const targetClass = await getForegroundWindowClass();
+
+        if (abortedBeforeMic()) {
+          pendingStopRef.current = false;
+          pendingCancelRef.current = false;
+          return;
+        }
+
+        // Pre-flight is done. Show recording UI IMMEDIATELY for snappy feedback.
+        // The slow cpal+WS work runs in the background. On failure we roll the
+        // phase back to idle.
+        recordingStartRef.current = performance.now();
+        setPhaseSync("recording");
+        console.log("[Live] starting cpal recording, deviceId =", deviceId);
+        try {
+          await apiStartRecording(deviceId);
+          console.log("[Live] cpal started");
+          void clearMicWarning();
+        } catch (e) {
+          recordingStartRef.current = null;
+          setPhaseSync("idle");
+          const warning = await classifyStartFailure(deviceId);
+          if (warning) {
+            await surfaceMicWarning(warning);
+          } else {
+            await fail("Failed to start recording", String(e));
+          }
+          return;
+        }
+
+        if (abortedBeforeMic()) {
+          pendingStopRef.current = false;
+          pendingCancelRef.current = false;
+          recordingStartRef.current = null;
+          await apiStopRecording().catch(() => {});
+          setAudioLevel(0);
+          setPhaseSync("idle");
+          return;
+        }
+
+        // Resolve a valid streaming model. Pull from setting; if it's empty or
+        // points at a model that's no longer streaming-capable in our registry,
+        // pick the first streaming model for the active provider and persist it
+        // so the readiness banner and pre-flight stay consistent.
+        const persistedModel =
+          (await getSetting<string>("liveTranscriptionModel")) ?? "";
+        const streamingProvider = (
+          modelRegistry.transcriptionProviders as RegistryProvider[]
+        ).find((p) => p.id === provider);
+        const streamingModels =
+          streamingProvider?.models.filter((m) => m.streaming === true) ?? [];
+        const modelIsValid = streamingModels.some(
+          (m) => m.id === persistedModel,
+        );
+        const model =
+          modelIsValid && persistedModel
+            ? persistedModel
+            : streamingModels[0]?.id ?? "";
+        if (model !== persistedModel) {
+          console.warn(
+            "[Live] persisted model invalid/empty, switching to",
+            model,
+          );
+          await setSetting("liveTranscriptionModel", model);
+        }
+
+        // language === "auto" or null → the Rust adapter omits the field from
+        // session.update, letting the provider auto-detect from audio.
+        const sessionLanguage =
+          !language || language === "auto" ? null : language;
+        console.log(
+          "[Live] opening WS session: provider =",
+          provider,
+          "model =",
+          model,
+          "language =",
+          sessionLanguage,
+        );
+        let sid: number;
+        try {
+          sid = await startLiveSession({
+            providerId: provider,
+            model,
+            language: sessionLanguage,
+            dictionary: transcriptionDict,
+            apiKey,
+            expectedHwnd: hwnd,
+          });
+        } catch (e) {
+          recordingStartRef.current = null;
+          await apiStopRecording().catch(() => {});
+          setPhaseSync("idle");
+          await fail("Failed to open Live session", String(e));
+          return;
+        }
+
+        sessionIdRef.current = sid;
+        console.log("[Live] WS session opened, session_id =", sid);
+
+        if (pendingCancelRef.current) {
+          pendingCancelRef.current = false;
+          pendingStopRef.current = false;
+          recordingStartRef.current = null;
+          await cancelLiveSession(sid).catch(() => {});
+          sessionIdRef.current = null;
+          await apiStopRecording().catch(() => {});
+          setAudioLevel(0);
+          setPhaseSync("idle");
+          return;
+        }
+
+        if (pendingStopRef.current) {
+          pendingStopRef.current = false;
+          startInFlightRef.current = false;
+          void runStop();
+          return;
+        }
+
+        try {
+          const soundEnabled = await getSetting<boolean>("soundEnabled");
+          if (soundEnabled !== false) playStartSound();
+        } catch (e) {
+          console.warn("[Live] start sound failed:", e);
+        }
+
+        // Notifications are optional. A plugin/permission failure must never tear
+        // down the UI while leaving the already-open WebSocket session alive.
+        try {
+          const permitted =
+            (await isPermissionGranted()) ||
+            (await requestPermission()) === "granted";
+          if (permitted) {
+            await sendNotification({
+              title: "Live mode active",
+              body: targetClass
+                ? `Typing into ${targetClass}`
+                : "Typing into the focused window",
+            });
+          }
+        } catch (e) {
+          console.warn("[Live] notification failed:", e);
+        }
+      } finally {
+        startInFlightRef.current = false;
+      }
+    },
+    [onToast, runStop, setPhaseSync],
+  );
+
+  const stop = useCallback(async () => {
+    if (startInFlightRef.current) {
+      pendingStopRef.current = true;
+      return;
+    }
+    await runStop();
+  }, [runStop]);
 
   const toggle = useCallback(
     async (deviceId?: string) => {
-      if (phase === "idle") await start(deviceId);
-      else if (phase === "recording") await stop();
+      if (phaseRef.current === "idle") await start(deviceId);
+      else if (phaseRef.current === "recording") await stop();
     },
-    [phase, start, stop],
+    [start, stop],
   );
 
   const cancel = useCallback(async () => {
+    if (startInFlightRef.current) {
+      pendingCancelRef.current = true;
+      pendingStopRef.current = false;
+      return;
+    }
     // Allow cancel from ANY non-idle phase so the user can force-recover from
     // a stuck polishing/processing state.
-    if (phase === "idle") return;
-    console.log("[Live] cancel() invoked, phase =", phase);
+    if (phaseRef.current === "idle") return;
+    console.log("[Live] cancel() invoked, phase =", phaseRef.current);
     try {
       if (sessionIdRef.current !== null) {
         try {
@@ -779,10 +851,10 @@ export function useLiveDictation({ onToast }: Options = {}) {
       }
     } finally {
       recordingStartRef.current = null;
-      setPhase("idle");
+      setPhaseSync("idle");
       setAudioLevel(0);
     }
-  }, [phase]);
+  }, [setPhaseSync]);
 
   return {
     phase,

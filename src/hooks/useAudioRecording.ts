@@ -30,6 +30,16 @@ function isEmptyTranscription(text: string): boolean {
   return !text.trim();
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+    promise.then(
+      (val) => { clearTimeout(timer); resolve(val); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
 type RecordingPhase = "idle" | "recording" | "processing";
 
 interface UseAudioRecordingOptions {
@@ -42,14 +52,23 @@ interface UseAudioRecordingOptions {
 
 export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
   const [phase, setPhase] = useState<RecordingPhase>("idle");
+  const phaseRef = useRef<RecordingPhase>("idle");
   const [audioLevel, setAudioLevel] = useState(0);
   const [transcript, setTranscript] = useState("");
   const unlistenRef = useRef<(() => void)[]>([]);
   const recordingStartRef = useRef<number | null>(null);
+  const startInFlightRef = useRef(false);
+  const pendingStopRef = useRef(false);
+  const pendingCancelRef = useRef(false);
   // Synchronous re-entrancy guard for stop(): the `phase` check alone is
   // stale under two rapid hotkey-release events (React commits state async),
   // which let one recording transcribe and paste twice.
   const stopInFlightRef = useRef(false);
+
+  const setPhaseSync = useCallback((next: RecordingPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
 
   // Subscribe to audio-level and recording-error events
   useEffect(() => {
@@ -61,7 +80,9 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       });
       const unlistenError = await onRecordingError((error) => {
         if (!cancelled) {
-          setPhase("idle");
+          pendingStopRef.current = false;
+          pendingCancelRef.current = false;
+          setPhaseSync("idle");
           onToast?.({
             title: "Recording Error",
             description: error,
@@ -83,43 +104,12 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       unlistenRef.current.forEach((fn) => fn());
       unlistenRef.current = [];
     };
-  }, [onToast]);
+  }, [onToast, setPhaseSync]);
 
-  const start = useCallback(
-    async (deviceId?: string) => {
-      if (phase !== "idle") return;
-      // Capture before the await so the duration reflects "user pressed
-      // hotkey" rather than "Rust finished initializing cpal". The ~50–100ms
-      // device-startup overhead is acceptable per the spec; cleared on failure
-      // so a failed start doesn't poison the next recording.
-      recordingStartRef.current = performance.now();
-      try {
-        await apiStartRecording(deviceId);
-        setPhase("recording");
-        void clearMicWarning();
-        const soundEnabled = await getSetting<boolean>("soundEnabled");
-        if (soundEnabled !== false) playStartSound();
-      } catch (e) {
-        recordingStartRef.current = null;
-        const warning = await classifyStartFailure(deviceId);
-        if (warning) {
-          await surfaceMicWarning(warning);
-        } else {
-          onToast?.({
-            title: "Failed to start recording",
-            description: String(e),
-            variant: "destructive",
-          });
-        }
-      }
-    },
-    [phase, onToast],
-  );
-
-  const stop = useCallback(async () => {
-    if (phase !== "recording" || stopInFlightRef.current) return;
+  const runStop = useCallback(async () => {
+    if (phaseRef.current !== "recording" || stopInFlightRef.current) return;
     stopInFlightRef.current = true;
-    setPhase("processing");
+    setPhaseSync("processing");
     // Capture duration as soon as we know the user released the hotkey,
     // before any awaits that would inflate the recorded length.
     const durationMs =
@@ -132,7 +122,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       const soundEnabled = await getSetting<boolean>("soundEnabled");
       if (soundEnabled !== false) playStopSound();
 
-      const audioData = await apiStopRecording();
+      const audioData = await withTimeout(apiStopRecording(), 10_000, "stopRecording");
       setAudioLevel(0);
 
       const settings = await loadTranscriptionSettings();
@@ -142,10 +132,10 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
         settings.agentAliases,
       );
 
-      const { text: providerText, detectedLanguage } = await transcribe(
-        audioData,
-        settings,
-        transcriptionDict,
+      const { text: providerText, detectedLanguage } = await withTimeout(
+        transcribe(audioData, settings, transcriptionDict),
+        125_000,
+        "transcribe",
       );
       console.log("[Whisperi] Transcription:", providerText);
       if (detectedLanguage) {
@@ -156,7 +146,6 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
         console.log(
           "[Whisperi] Empty transcription, skipping.",
         );
-        setPhase("idle");
         return;
       }
 
@@ -172,10 +161,10 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       // recoverable from history instead of console-only.
       let enhancementError: string | null = null;
       try {
-        const result = await enhance(
-          correctedText,
-          settings,
-          detectedLanguage,
+        const result = await withTimeout(
+          enhance(correctedText, settings, detectedLanguage),
+          45_000,
+          "enhance",
         );
         finalText = result.finalText;
         rawAiResponse = result.rawAiResponse;
@@ -199,7 +188,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       setTranscript(outputText);
 
       if (settings.autoPaste !== false) {
-        await pasteText(outputText);
+        await withTimeout(pasteText(outputText), 10_000, "pasteText");
       }
 
       await saveTranscription(
@@ -214,15 +203,12 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
         enhancementError,
         durationMs,
       );
-
-      setPhase("idle");
     } catch (e) {
       // Backend gate for silent/too-short clips (AudioError::NoSpeech) — an
       // accidental tap or silence hold must reset quietly, not raise a toast.
       if (String(e).includes("No speech detected")) {
         console.log("[Whisperi] No speech detected, skipping.");
         setAudioLevel(0);
-        setPhase("idle");
         return;
       }
       console.error("[Whisperi] Transcription failed:", e);
@@ -231,26 +217,98 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
         description: String(e),
         variant: "destructive",
       });
-      setPhase("idle");
     } finally {
       stopInFlightRef.current = false;
+      setPhaseSync("idle");
     }
-  }, [phase, onToast]);
+  }, [onToast, setPhaseSync]);
+
+  const start = useCallback(
+    async (deviceId?: string) => {
+      if (phaseRef.current !== "idle" || startInFlightRef.current || stopInFlightRef.current) {
+        return;
+      }
+      startInFlightRef.current = true;
+      pendingStopRef.current = false;
+      pendingCancelRef.current = false;
+      // Capture before the await so the duration reflects "user pressed
+      // hotkey" rather than "Rust finished initializing cpal". The ~50–100ms
+      // device-startup overhead is acceptable per the spec; cleared on failure
+      // so a failed start doesn't poison the next recording.
+      recordingStartRef.current = performance.now();
+      try {
+        await apiStartRecording(deviceId);
+        startInFlightRef.current = false;
+
+        if (pendingCancelRef.current) {
+          pendingCancelRef.current = false;
+          pendingStopRef.current = false;
+          recordingStartRef.current = null;
+          await apiStopRecording().catch(() => {});
+          setAudioLevel(0);
+          setPhaseSync("idle");
+          return;
+        }
+
+        setPhaseSync("recording");
+        void clearMicWarning();
+
+        if (pendingStopRef.current) {
+          pendingStopRef.current = false;
+          void runStop();
+          return;
+        }
+
+        const soundEnabled = await getSetting<boolean>("soundEnabled");
+        if (soundEnabled !== false) playStartSound();
+      } catch (e) {
+        startInFlightRef.current = false;
+        pendingStopRef.current = false;
+        pendingCancelRef.current = false;
+        recordingStartRef.current = null;
+        setPhaseSync("idle");
+        const warning = await classifyStartFailure(deviceId);
+        if (warning) {
+          await surfaceMicWarning(warning);
+        } else {
+          onToast?.({
+            title: "Failed to start recording",
+            description: String(e),
+            variant: "destructive",
+          });
+        }
+      }
+    },
+    [onToast, runStop, setPhaseSync],
+  );
+
+  const stop = useCallback(async () => {
+    if (startInFlightRef.current) {
+      pendingStopRef.current = true;
+      return;
+    }
+    await runStop();
+  }, [runStop]);
 
   const toggle = useCallback(
     async (deviceId?: string) => {
-      if (phase === "idle") {
+      if (phaseRef.current === "idle") {
         await start(deviceId);
-      } else if (phase === "recording") {
+      } else if (phaseRef.current === "recording") {
         await stop();
       }
       // If processing, ignore toggle
     },
-    [phase, start, stop],
+    [start, stop],
   );
 
   const cancel = useCallback(async () => {
-    if (phase === "recording") {
+    if (startInFlightRef.current) {
+      pendingCancelRef.current = true;
+      pendingStopRef.current = false;
+      return;
+    }
+    if (phaseRef.current === "recording" || phaseRef.current === "processing") {
       try {
         await apiStopRecording();
       } catch {
@@ -258,9 +316,9 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       }
       recordingStartRef.current = null;
       setAudioLevel(0);
-      setPhase("idle");
+      setPhaseSync("idle");
     }
-  }, [phase]);
+  }, [setPhaseSync]);
 
   return {
     phase,

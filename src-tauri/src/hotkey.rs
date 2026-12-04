@@ -1,6 +1,8 @@
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -307,6 +309,7 @@ pub struct HookRuntimeState {
     pub enabled: bool,
     pub capturing: bool,
     pub pressed_vks: HashSet<u32>,
+    pub pressed_at: HashMap<u32, Instant>,
     pub active: bool,
     pub need_win_menu_mask: bool,
     pub capture_pressed: HashSet<u32>,
@@ -317,6 +320,10 @@ pub struct HookRuntimeState {
 #[derive(Clone)]
 pub struct HotkeyManager {
     state: Arc<Mutex<HookRuntimeState>>,
+    #[cfg(windows)]
+    hook_thread_id: Arc<AtomicU32>,
+    #[cfg(windows)]
+    tx: std::sync::mpsc::SyncSender<OutboundEvent>,
 }
 
 #[derive(Clone, Serialize)]
@@ -327,6 +334,7 @@ struct CapturePayload {
 enum OutboundEvent {
     HotkeyPressed,
     HotkeyReleased,
+    MaskWinMenu,
     CapturePreview(String),
     Captured(String),
     CaptureCancelled,
@@ -338,6 +346,7 @@ impl HotkeyManager {
 
         #[cfg(windows)]
         {
+            let hook_thread_id = Arc::new(AtomicU32::new(0));
             let (tx, rx) = std::sync::mpsc::sync_channel::<OutboundEvent>(64);
             let app_clone = app.clone();
             std::thread::Builder::new()
@@ -350,6 +359,9 @@ impl HotkeyManager {
                             }
                             OutboundEvent::HotkeyReleased => {
                                 let _ = app_clone.emit("hotkey-released", ());
+                            }
+                            OutboundEvent::MaskWinMenu => {
+                                win_hook::send_win_menu_mask_key();
                             }
                             OutboundEvent::CapturePreview(hotkey) => {
                                 let _ = app_clone
@@ -367,10 +379,19 @@ impl HotkeyManager {
                 })
                 .ok();
 
-            win_hook::install_hook_thread(state.clone(), tx);
+            win_hook::install_hook_thread(state.clone(), tx.clone(), hook_thread_id.clone());
+
+            Self {
+                state,
+                hook_thread_id,
+                tx,
+            }
         }
 
-        Self { state }
+        #[cfg(not(windows))]
+        {
+            Self { state }
+        }
     }
 
     pub fn configure(&self, shortcut: &str, enabled: bool) {
@@ -380,6 +401,7 @@ impl HotkeyManager {
             guard.active = false;
             guard.need_win_menu_mask = false;
             guard.pressed_vks.clear();
+            guard.pressed_at.clear();
         }
     }
 
@@ -388,10 +410,35 @@ impl HotkeyManager {
             guard.capturing = capturing;
             guard.active = false;
             guard.pressed_vks.clear();
+            guard.pressed_at.clear();
             guard.capture_pressed.clear();
             guard.capture_peak.clear();
             if !capturing {
                 guard.capture_swallowed.clear();
+            }
+        }
+    }
+
+    /// Reinstall the native low-level keyboard hook and reset transient key state.
+    /// Recovers from Windows silently dropping WH_KEYBOARD_LL (e.g. sleep/wake,
+    /// session lock/unlock, RDP reconnect, display changes, or hook timeouts).
+    pub fn reinstall_hook(&self) {
+        #[cfg(windows)]
+        {
+            let mut was_active = false;
+            if let Ok(mut guard) = self.state.lock() {
+                was_active = guard.active;
+                guard.active = false;
+                guard.need_win_menu_mask = false;
+                guard.pressed_vks.clear();
+                guard.pressed_at.clear();
+            }
+            if was_active {
+                let _ = self.tx.try_send(OutboundEvent::HotkeyReleased);
+            }
+            let tid = self.hook_thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                win_hook::post_reinstall_hook(tid);
             }
         }
     }
@@ -403,18 +450,25 @@ mod win_hook {
         all_tokens_pressed, exact_tokens_match, format_captured_vks, HookRuntimeState,
         OutboundEvent,
     };
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::SyncSender;
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-        MSG, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
+
+    const WM_REINSTALL_HOOK: u32 = WM_APP + 1;
+    const STALE_VK_GRACE: Duration = Duration::from_millis(500);
 
     struct HookContext {
         state: Arc<Mutex<HookRuntimeState>>,
@@ -428,7 +482,7 @@ mod win_hook {
         (state & 0x8000) != 0
     }
 
-    fn send_win_menu_mask_key() {
+    pub fn send_win_menu_mask_key() {
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -443,6 +497,12 @@ mod win_hook {
         };
         unsafe {
             let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn post_reinstall_hook(tid: u32) {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_REINSTALL_HOOK, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -468,13 +528,32 @@ mod win_hook {
 
                     if let Ok(mut guard) = ctx.state.lock() {
                         if is_down {
-                            // Prune stale VKs whose key-up was missed (e.g. UAC, lock screen, elevated windows).
-                            guard
+                            let now = Instant::now();
+                            // Prune stale VKs older than STALE_VK_GRACE whose key-up was missed
+                            // (e.g. UAC, lock screen, elevated windows), without risking false
+                            // pruning on fast multi-key chords before GetAsyncKeyState settles.
+                            let stale: Vec<u32> = guard
                                 .pressed_vks
-                                .retain(|&k| k == vk || is_vk_physically_down(k));
+                                .iter()
+                                .copied()
+                                .filter(|&k| {
+                                    k != vk
+                                        && guard
+                                            .pressed_at
+                                            .get(&k)
+                                            .is_some_and(|t| now.duration_since(*t) >= STALE_VK_GRACE)
+                                        && !is_vk_physically_down(k)
+                                })
+                                .collect();
+                            for k in stale {
+                                guard.pressed_vks.remove(&k);
+                                guard.pressed_at.remove(&k);
+                            }
                             guard.pressed_vks.insert(vk);
+                            guard.pressed_at.insert(vk, now);
                         } else if is_up {
                             guard.pressed_vks.remove(&vk);
+                            guard.pressed_at.remove(&vk);
                         }
 
                         if guard.capturing {
@@ -541,7 +620,7 @@ mod win_hook {
                     }
 
                     if mask_win_release {
-                        send_win_menu_mask_key();
+                        let _ = ctx.tx.try_send(OutboundEvent::MaskWinMenu);
                     }
 
                     if swallow {
@@ -557,24 +636,54 @@ mod win_hook {
     pub fn install_hook_thread(
         state: Arc<Mutex<HookRuntimeState>>,
         tx: SyncSender<OutboundEvent>,
+        hook_thread_id: Arc<AtomicU32>,
     ) {
         let _ = HOOK_CTX.set(HookContext { state, tx });
         std::thread::Builder::new()
             .name("whisperi-hotkey-hook".into())
-            .spawn(|| unsafe {
-                let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
-                else {
-                    log::error!("Failed to install Windows low-level keyboard hook");
-                    return;
+            .spawn(move || unsafe {
+                // Force creation of the thread's Win32 message queue before exposing its TID
+                // so PostThreadMessageW(WM_REINSTALL_HOOK) never fails on startup.
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                hook_thread_id.store(GetCurrentThreadId(), Ordering::Release);
+
+                let mut hook = match SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(ll_keyboard_proc),
+                    None,
+                    0,
+                ) {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        log::error!("Failed to install Windows low-level keyboard hook: {e}");
+                        None
+                    }
                 };
 
-                let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.hwnd.is_invalid() && msg.message == WM_REINSTALL_HOOK {
+                        if let Some(old) = hook.take() {
+                            let _ = UnhookWindowsHookEx(old);
+                        }
+                        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                            Ok(new_hook) => {
+                                hook = Some(new_hook);
+                                log::info!("Reinstalled Windows low-level keyboard hook");
+                            }
+                            Err(e) => {
+                                log::error!("Failed to reinstall Windows low-level keyboard hook: {e}");
+                            }
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
-                let _ = UnhookWindowsHookEx(hook);
+                if let Some(old) = hook.take() {
+                    let _ = UnhookWindowsHookEx(old);
+                }
             })
             .ok();
     }
@@ -621,11 +730,22 @@ mod tests {
     fn configure_and_capture_clear_stale_pressed_state() {
         let state = Arc::new(Mutex::new(HookRuntimeState {
             pressed_vks: [0xA2, 0x0D].into_iter().collect(),
+            pressed_at: [(0xA2, Instant::now()), (0x0D, Instant::now())]
+                .into_iter()
+                .collect(),
             active: true,
             need_win_menu_mask: true,
             ..Default::default()
         }));
-        let manager = HotkeyManager { state: state.clone() };
+        #[cfg(windows)]
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let manager = HotkeyManager {
+            state: state.clone(),
+            #[cfg(windows)]
+            hook_thread_id: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            tx,
+        };
 
         manager.configure("Ctrl+Win", true);
         {
@@ -635,11 +755,13 @@ mod tests {
             assert!(!guard.active);
             assert!(!guard.need_win_menu_mask);
             assert!(guard.pressed_vks.is_empty());
+            assert!(guard.pressed_at.is_empty());
         }
 
         {
             let mut guard = state.lock().unwrap();
             guard.pressed_vks.insert(0x5B);
+            guard.pressed_at.insert(0x5B, Instant::now());
             guard.active = true;
         }
         manager.set_capturing(true);
@@ -648,6 +770,22 @@ mod tests {
             assert!(guard.capturing);
             assert!(!guard.active);
             assert!(guard.pressed_vks.is_empty());
+            assert!(guard.pressed_at.is_empty());
         }
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.capturing = false;
+            guard.pressed_vks.insert(0xA2);
+            guard.active = true;
+        }
+        manager.reinstall_hook();
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.active);
+            assert!(guard.pressed_vks.is_empty());
+        }
+        #[cfg(windows)]
+        assert!(matches!(rx.try_recv(), Ok(OutboundEvent::HotkeyReleased)));
     }
 }

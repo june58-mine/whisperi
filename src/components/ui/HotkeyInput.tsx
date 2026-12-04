@@ -102,9 +102,16 @@ export function HotkeyInput({ value, onChange, disabled }: HotkeyInputProps) {
       }
     };
 
+    const handleBlur = () => {
+      setPreview("");
+      setListening(false);
+    };
+
     window.addEventListener("mousedown", handleClickOutside);
+    window.addEventListener("blur", handleBlur);
     return () => {
       window.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("blur", handleBlur);
       unlistenPreview.then((fn) => fn());
       unlistenCaptured.then((fn) => fn());
       unlistenCancelled.then((fn) => fn());

@@ -34,6 +34,7 @@ pub fn start_recording(
     std::thread::Builder::new()
         .name("whisperi-audio-level".to_string())
         .spawn(move || {
+            let mut emitted_error = false;
             while is_recording.load(Ordering::SeqCst) {
                 let level = *peak_level.lock().unwrap();
                 let _ = app.emit("audio-level", AudioLevelPayload { level });
@@ -41,10 +42,18 @@ pub fn start_recording(
                 // Check for recording errors
                 if let Some(error) = recording_error.lock().unwrap().clone() {
                     let _ = app.emit("recording-error", RecordingErrorPayload { error });
+                    emitted_error = true;
                     break;
                 }
 
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+
+            // Catch errors set right before is_recording flipped false (e.g. stream init failure)
+            if !emitted_error {
+                if let Some(error) = recording_error.lock().unwrap().clone() {
+                    let _ = app.emit("recording-error", RecordingErrorPayload { error });
+                }
             }
 
             // Emit a final zero level when recording stops
