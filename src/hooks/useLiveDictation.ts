@@ -24,9 +24,10 @@ import {
   getAgentAliases,
   getCustomDictionary,
   showSettings,
+  onSettingsChanged,
   type LiveErrorPayload,
 } from "@/services/tauriApi";
-import { playStartSound, playStopSound } from "@/utils/sounds";
+import { playStartSound, playStopSound, warmupAudio } from "@/utils/sounds";
 import { classifyStartFailure, surfaceMicWarning, clearMicWarning } from "@/utils/micWarning";
 import modelRegistry from "@/models/modelRegistryData.json";
 import {
@@ -142,10 +143,28 @@ export function useLiveDictation({ onToast }: Options = {}) {
   const pendingStopRef = useRef(false);
   const pendingCancelRef = useRef(false);
   const stopInFlightRef = useRef(false);
+  const soundEnabledRef = useRef(true);
 
   const setPhaseSync = useCallback((next: LivePhase) => {
     phaseRef.current = next;
     setPhase(next);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const syncSoundSetting = () => {
+      getSetting<boolean>("soundEnabled")
+        .then((val) => {
+          if (!cancelled) soundEnabledRef.current = val !== false;
+        })
+        .catch(() => {});
+    };
+    syncSoundSetting();
+    const unlistenP = onSettingsChanged(syncSoundSetting);
+    return () => {
+      cancelled = true;
+      void unlistenP.then((fn) => fn());
+    };
   }, []);
   const accumulatedRawRef = useRef<string>("");
   const totalCharsTypedRef = useRef<number>(0);
@@ -369,8 +388,7 @@ export function useLiveDictation({ onToast }: Options = {}) {
     recordingStartRef.current = null;
 
     try {
-      const soundEnabled = await getSetting<boolean>("soundEnabled");
-      if (soundEnabled !== false) playStopSound();
+      if (soundEnabledRef.current) void playStopSound();
 
       const sid = sessionIdRef.current;
       // Arm a waiter for this session's terminal `live-session-closed` event
@@ -595,6 +613,7 @@ export function useLiveDictation({ onToast }: Options = {}) {
 
       const abortedBeforeMic = () => pendingCancelRef.current || pendingStopRef.current;
       try {
+        if (soundEnabledRef.current) warmupAudio();
         // Clear any previous error so the readiness banner doesn't show stale info.
         await setSetting("liveLastError", "").catch(() => {});
 
@@ -700,6 +719,8 @@ export function useLiveDictation({ onToast }: Options = {}) {
           return;
         }
 
+        if (soundEnabledRef.current) void playStartSound();
+
         // Resolve a valid streaming model. Pull from setting; if it's empty or
         // points at a model that's no longer streaming-capable in our registry,
         // pick the first streaming model for the active provider and persist it
@@ -776,13 +797,6 @@ export function useLiveDictation({ onToast }: Options = {}) {
           startInFlightRef.current = false;
           void runStop();
           return;
-        }
-
-        try {
-          const soundEnabled = await getSetting<boolean>("soundEnabled");
-          if (soundEnabled !== false) playStartSound();
-        } catch (e) {
-          console.warn("[Live] start sound failed:", e);
         }
 
         // Notifications are optional. A plugin/permission failure must never tear

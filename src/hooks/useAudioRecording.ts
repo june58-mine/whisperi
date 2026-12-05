@@ -8,8 +8,9 @@ import {
   getSetting,
   setSetting,
   saveTranscription,
+  onSettingsChanged,
 } from "@/services/tauriApi";
-import { playStartSound, playStopSound } from "@/utils/sounds";
+import { playStartSound, playStopSound, warmupAudio } from "@/utils/sounds";
 import {
   classifyStartFailure,
   surfaceMicWarning,
@@ -60,6 +61,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
   const startInFlightRef = useRef(false);
   const pendingStopRef = useRef(false);
   const pendingCancelRef = useRef(false);
+  const soundEnabledRef = useRef(true);
   // Synchronous re-entrancy guard for stop(): the `phase` check alone is
   // stale under two rapid hotkey-release events (React commits state async),
   // which let one recording transcribe and paste twice.
@@ -68,6 +70,24 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
   const setPhaseSync = useCallback((next: RecordingPhase) => {
     phaseRef.current = next;
     setPhase(next);
+  }, []);
+
+  // Cache soundEnabled so start/stop tones fire without an extra IPC roundtrip
+  useEffect(() => {
+    let cancelled = false;
+    const syncSoundSetting = () => {
+      getSetting<boolean>("soundEnabled")
+        .then((val) => {
+          if (!cancelled) soundEnabledRef.current = val !== false;
+        })
+        .catch(() => {});
+    };
+    syncSoundSetting();
+    const unlistenP = onSettingsChanged(syncSoundSetting);
+    return () => {
+      cancelled = true;
+      void unlistenP.then((fn) => fn());
+    };
   }, []);
 
   // Subscribe to audio-level and recording-error events
@@ -119,8 +139,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
     recordingStartRef.current = null;
 
     try {
-      const soundEnabled = await getSetting<boolean>("soundEnabled");
-      if (soundEnabled !== false) playStopSound();
+      if (soundEnabledRef.current) void playStopSound();
 
       const audioData = await withTimeout(apiStopRecording(), 10_000, "stopRecording");
       setAudioLevel(0);
@@ -236,6 +255,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
       // device-startup overhead is acceptable per the spec; cleared on failure
       // so a failed start doesn't poison the next recording.
       recordingStartRef.current = performance.now();
+      if (soundEnabledRef.current) warmupAudio();
       try {
         await apiStartRecording(deviceId);
         startInFlightRef.current = false;
@@ -259,8 +279,7 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
           return;
         }
 
-        const soundEnabled = await getSetting<boolean>("soundEnabled");
-        if (soundEnabled !== false) playStartSound();
+        if (soundEnabledRef.current) void playStartSound();
       } catch (e) {
         startInFlightRef.current = false;
         pendingStopRef.current = false;
