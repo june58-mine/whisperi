@@ -232,6 +232,7 @@ const API_KEY_MAP: Record<string, string> = {
   mistral: "mistralApiKey",
   qwen: "qwenApiKey",
   deepseek: "deepseekApiKey",
+  cohere: "cohereApiKey",
   openrouter: "openrouterApiKey",
 };
 

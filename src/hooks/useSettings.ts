@@ -80,6 +80,7 @@ export interface Settings {
   mistralApiKey: string;
   qwenApiKey: string;
   deepseekApiKey: string;
+  cohereApiKey: string;
   openrouterApiKey: string;
 }
 
@@ -119,6 +120,7 @@ const DEFAULTS: Settings = {
   mistralApiKey: "",
   qwenApiKey: "",
   deepseekApiKey: "",
+  cohereApiKey: "",
   openrouterApiKey: "",
 };
 
@@ -133,7 +135,7 @@ const STORE_KEYS = [
   "selectedMicDeviceId", "debugMode", "uiLanguage",
 ] as const satisfies readonly (keyof Settings)[];
 
-const API_PROVIDERS = ["openai", "anthropic", "gemini", "groq", "mistral", "qwen", "deepseek", "openrouter"] as const;
+const API_PROVIDERS = ["openai", "anthropic", "gemini", "groq", "mistral", "qwen", "deepseek", "cohere", "openrouter"] as const;
 
 export function useSettings() {
   const [settings, setSettings] = useState<Settings>(DEFAULTS);

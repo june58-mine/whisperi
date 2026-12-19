@@ -100,6 +100,27 @@
       ]
     },
     {
+      "id": "cohere",
+      "name": "Cohere",
+      "baseUrl": "https://api.cohere.com/v2",
+      "models": [
+        {
+          "id": "cohere-transcribe-2.0",
+          "name": "Cohere Transcribe 2.0",
+          "params": "2B",
+          "description": "High-accuracy multilingual ASR (14 langs, auto-detect). Free Trial API key supported.",
+          "streaming": false
+        },
+        {
+          "id": "cohere-transcribe-2.0-nano",
+          "name": "Cohere Transcribe 2.0 Nano",
+          "params": "450M",
+          "description": "Fast, lightweight multilingual ASR (14 langs, auto-detect). Free Trial API key supported.",
+          "streaming": false
+        }
+      ]
+    },
+    {
       "id": "openrouter",
       "name": "OpenRouter",
       "baseUrl": "https://openrouter.ai/api/v1",

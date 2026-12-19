@@ -345,13 +345,14 @@ async fn post_transcription(
     audio_data: Vec<u8>,
     fields: Vec<(&'static str, String)>,
 ) -> Result<TranscriptionResponse> {
-    let file_part = multipart::Part::bytes(audio_data)
-        .file_name("audio.wav")
-        .mime_str("audio/wav")?;
-    let mut form = multipart::Form::new().part("file", file_part);
+    let mut form = multipart::Form::new();
     for (name, value) in fields {
         form = form.text(name, value);
     }
+    let file_part = multipart::Part::bytes(audio_data)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")?;
+    form = form.part("file", file_part);
     log::info!("[Whisperi] POST {}", url);
     let response = crate::http::HTTP_CLIENT
         .post(url)
@@ -397,7 +398,7 @@ pub async fn transcribe_openai(
 fn normalize_provider_language(lang: Option<&str>) -> Option<String> {
     let raw = lang?.trim();
     let raw = raw.split(['-', '_']).next().unwrap_or(raw);
-    if raw.is_empty() {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
         return None;
     }
     // If it already looks like a 2-3 letter code, keep it.
@@ -598,6 +599,60 @@ pub async fn transcribe_openrouter(
     })
 }
 
+/// Languages supported by Cohere Transcribe 2 (`/v2/audio/transcriptions`).
+const COHERE_SUPPORTED_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
+
+/// Text fields for Cohere's `/v2/audio/transcriptions` endpoint.
+/// `language` is required on Cohere Transcribe 2: pass the ISO 639-1 code for
+/// a single supported language, or `"auto"` for auto-detect, bilingual pairs,
+/// or unsupported single-language codes. Cohere Transcribe 2 does not accept
+/// custom vocabulary/prompts, and `verbose_json` only echoes the requested
+/// `language` value rather than a detected language.
+pub(crate) fn cohere_form_fields(
+    model: &str,
+    languages: &[String],
+) -> Vec<(&'static str, String)> {
+    let language = match languages {
+        [only] => {
+            let code = only.trim().to_ascii_lowercase();
+            if COHERE_SUPPORTED_LANGUAGES.contains(&code.as_str()) {
+                code
+            } else {
+                log::warn!(
+                    "[Whisperi] Cohere does not support language '{}'; falling back to 'auto'",
+                    only
+                );
+                "auto".to_string()
+            }
+        }
+        _ => "auto".to_string(),
+    };
+    vec![("model", model.to_string()), ("language", language)]
+}
+
+/// Transcribe audio via Cohere Transcribe (`/v2/audio/transcriptions`).
+pub async fn transcribe_cohere(
+    audio_data: Vec<u8>,
+    api_key: &str,
+    model: &str,
+    languages: &[String],
+) -> Result<CloudTranscription> {
+    let result = post_transcription(
+        "https://api.cohere.com/v2/audio/transcriptions",
+        api_key.trim(),
+        audio_data,
+        cohere_form_fields(model, languages),
+    )
+    .await?;
+    log_transcription_result("Cohere", &result.text, None);
+    Ok(CloudTranscription {
+        text: result.text,
+        detected_language: None,
+    })
+}
+
 /// Transcribe audio via Mistral Voxtral (`/v1/audio/transcriptions`).
 pub async fn transcribe_mistral(
     audio_data: Vec<u8>,
@@ -702,6 +757,67 @@ mod tests {
             let r: TranscriptionResponse = serde_json::from_str(body).unwrap();
             assert_eq!(r.detected_language(), None, "{body}");
         }
+    }
+
+    #[test]
+    fn cohere_auto_and_bilingual_send_language_auto() {
+        assert_eq!(
+            cohere_form_fields("cohere-transcribe-2.0", &[]),
+            vec![
+                ("model", "cohere-transcribe-2.0".to_string()),
+                ("language", "auto".to_string()),
+            ]
+        );
+        assert_eq!(
+            cohere_form_fields("cohere-transcribe-2.0", &langs(&["ko", "en"])),
+            vec![
+                ("model", "cohere-transcribe-2.0".to_string()),
+                ("language", "auto".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cohere_single_supported_language_sends_iso_code() {
+        assert_eq!(
+            cohere_form_fields("cohere-transcribe-2.0", &langs(&["ko"])),
+            vec![
+                ("model", "cohere-transcribe-2.0".to_string()),
+                ("language", "ko".to_string()),
+            ]
+        );
+        assert_eq!(
+            cohere_form_fields("cohere-transcribe-2.0", &langs(&["EN"])),
+            vec![
+                ("model", "cohere-transcribe-2.0".to_string()),
+                ("language", "en".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cohere_unsupported_single_language_falls_back_to_auto() {
+        assert_eq!(
+            cohere_form_fields("cohere-transcribe-2.0", &langs(&["ru"])),
+            vec![
+                ("model", "cohere-transcribe-2.0".to_string()),
+                ("language", "auto".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cohere_never_sends_prompt_or_response_format() {
+        let fields = cohere_form_fields("cohere-transcribe-2.0-nano", &langs(&["ko"]));
+        assert!(fields.iter().all(|(k, _)| {
+            !matches!(*k, "prompt" | "keywords[]" | "context_bias" | "response_format")
+        }));
+    }
+
+    #[test]
+    fn normalize_provider_language_ignores_auto() {
+        assert_eq!(normalize_provider_language(Some("auto")), None);
+        assert_eq!(normalize_provider_language(Some("AUTO")), None);
     }
 
     #[test]

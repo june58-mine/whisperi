@@ -9,6 +9,7 @@ export const API_KEY_MAP: Record<string, keyof Settings> = {
   mistral: "mistralApiKey",
   qwen: "qwenApiKey",
   deepseek: "deepseekApiKey",
+  cohere: "cohereApiKey",
   openrouter: "openrouterApiKey",
 };
 
@@ -32,6 +33,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   mistral: "Mistral",
   qwen: "Qwen",
   deepseek: "DeepSeek",
+  cohere: "Cohere",
   openrouter: "OpenRouter",
 };
 
@@ -45,6 +47,7 @@ export function getTranscriptionProviders(settings: Settings): ProviderTabItem[]
     { id: "groq", name: "Groq", recommended: true, hasKey: !!settings.groqApiKey },
     { id: "mistral", name: "Mistral", hasKey: !!settings.mistralApiKey },
     { id: "qwen", name: "Qwen", hasKey: !!settings.qwenApiKey },
+    { id: "cohere", name: "Cohere", hasKey: !!settings.cohereApiKey },
     { id: "openrouter", name: "OpenRouter", hasKey: !!settings.openrouterApiKey },
   ];
 }

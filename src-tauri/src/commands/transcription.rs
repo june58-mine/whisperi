@@ -219,6 +219,10 @@ fn prepare_language_params(
     (primary, secondary, prompt)
 }
 
+fn provider_supports_dictionary(provider: &str) -> bool {
+    !matches!(provider, "qwen" | "cohere")
+}
+
 #[tauri::command]
 pub async fn transcribe_cloud(
     audio_data: Vec<u8>,
@@ -246,7 +250,7 @@ pub async fn transcribe_cloud(
         secondary_language,
         dictionary,
         protected_terms,
-        provider != "qwen",
+        provider_supports_dictionary(&provider),
         |audio, hints| {
             request_cloud_transcription(audio, &provider, &api_key, &model, &languages, hints)
         },
@@ -280,6 +284,10 @@ async fn request_cloud_transcription(
         "mistral" => {
             transcription::cloud::transcribe_mistral(audio_data, api_key, model, languages, &hints)
                 .await
+        }
+
+        "cohere" => {
+            transcription::cloud::transcribe_cohere(audio_data, api_key, model, languages).await
         }
 
         "openrouter" => {
@@ -726,6 +734,15 @@ mod tests {
             resolve_language(Some("ja"), Some("zh"), None, "谢谢你的帮助"),
             Some("zh".to_string())
         );
+    }
+
+    #[test]
+    fn provider_supports_dictionary_excludes_qwen_and_cohere() {
+        assert!(!provider_supports_dictionary("cohere"));
+        assert!(!provider_supports_dictionary("qwen"));
+        assert!(provider_supports_dictionary("openai"));
+        assert!(provider_supports_dictionary("groq"));
+        assert!(provider_supports_dictionary("mistral"));
     }
 
     #[test]

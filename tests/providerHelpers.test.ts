@@ -12,6 +12,7 @@ import modelRegistry from "../src/models/modelRegistryData.json";
 const settings = {
   openaiApiKey: "openai-test-key",
   deepseekApiKey: "deepseek-test-key",
+  cohereApiKey: "cohere-test-key",
 } as Settings;
 
 describe("DeepSeek enhancement provider", () => {
@@ -34,5 +35,28 @@ describe("DeepSeek enhancement provider", () => {
     ]);
     expect(getTranscriptionProviders(settings).some((p) => p.id === "deepseek")).toBe(false);
     expect(modelRegistry.transcriptionProviders.some((p) => p.id === "deepseek")).toBe(false);
+  });
+});
+
+describe("Cohere transcription provider", () => {
+  test("uses a separate API key and reports whether it is configured", () => {
+    expect(getApiKeyField("cohere")).toBe("cohereApiKey");
+    expect(getApiKey(settings, "cohere")).toBe("cohere-test-key");
+    expect(providerDisplayName("cohere")).toBe("Cohere");
+    expect(getTranscriptionProviders(settings).find((p) => p.id === "cohere"))
+      .toMatchObject({ name: "Cohere", hasKey: true });
+    expect(getTranscriptionProviders({ ...settings, cohereApiKey: "" })
+      .find((p) => p.id === "cohere")?.hasKey).toBe(false);
+  });
+
+  test("offers Transcribe 2.0 batch models without exposing a reasoning provider", () => {
+    const provider = modelRegistry.transcriptionProviders.find((p) => p.id === "cohere");
+    expect(provider?.models.map((m) => m.id)).toEqual([
+      "cohere-transcribe-2.0",
+      "cohere-transcribe-2.0-nano",
+    ]);
+    expect(provider?.models.every((m) => m.streaming === false)).toBe(true);
+    expect(getReasoningProviders(settings).some((p) => p.id === "cohere")).toBe(false);
+    expect(modelRegistry.cloudProviders.some((p) => p.id === "cohere")).toBe(false);
   });
 });

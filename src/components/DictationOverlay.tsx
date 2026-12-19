@@ -33,7 +33,7 @@ function DictationOverlayInner() {
     const hasAnyKey =
       settings.openaiApiKey || settings.anthropicApiKey || settings.geminiApiKey ||
       settings.groqApiKey || settings.mistralApiKey || settings.qwenApiKey ||
-      settings.deepseekApiKey || settings.openrouterApiKey;
+      settings.deepseekApiKey || settings.cohereApiKey || settings.openrouterApiKey;
     if (!hasAnyKey) {
       showSettings();
       return;
