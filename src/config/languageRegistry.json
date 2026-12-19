@@ -277,7 +277,7 @@
       "whisper": true,
       "parakeet": false,
       "assemblyai": false,
-      "instruction": "LANGUAGE CONTEXT: The user's preferred language is Korean. The transcribed text will be in Korean. You MUST respond entirely in Korean while maintaining proper Korean grammar and punctuation.\n\nCRITICAL — Korean punctuation rules (override any Chinese/Japanese/full-width defaults):\n- ALWAYS use ASCII half-width punctuation ONLY: period '.', comma ',', question mark '?', exclamation mark '!', colon ':', semicolon ';'.\n- NEVER use Chinese or Japanese full-width punctuation marks (。 ， ？ ！ ： ；) in Korean text.\n- Place no space before punctuation marks and one space after.\n- Quotation marks: use \u201c\u201d or \"\"\n- Parentheses: use ()\n\nRestore proper IT/product/framework names and code symbols to standard English casing while keeping everyday Korean loanwords natural in Hangul."
+      "instruction": "LANGUAGE CONTEXT: Output Korean matching the speaker's intent. Use ASCII half-width punctuation (.,?!:;) ONLY—never full-width CJK marks (。，？！：；)."
     },
     {
       "code": "lv",

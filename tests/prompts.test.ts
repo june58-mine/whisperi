@@ -138,6 +138,42 @@ describe("cleanup prompt profiles", () => {
   });
 });
 
+describe("Korean optimized cleanup prompts", () => {
+  test("all Korean modes use lean Korean internal profiles with few-shot examples and half-width punctuation", () => {
+    for (const mode of ["light", "standard", "full"] as const) {
+      const prompt = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, mode, undefined, undefined, "ko");
+      expect(prompt).not.toContain("We had a strong quarter");
+      expect(prompt).not.toContain("literal speech-to-text cleanup tool");
+      expect(prompt).toContain("[TRANSCRIBED_SPEECH]:");
+      expect(prompt).toContain(". , ? ! : ;");
+      expect(prompt).toContain("입력:");
+      expect(prompt).toContain("출력:");
+      expect(prompt).toContain("정리 텍스트만 출력");
+    }
+  });
+
+  test("Full Korean mode is self-contained with self-correction and structuring rules", () => {
+    const prompt = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, "full", undefined, undefined, "ko");
+    expect(prompt).toContain("자기수정");
+    expect(prompt).toContain("고급 다듬기·구조화");
+  });
+
+  test("Korean single-language prompts stay within token-efficiency budgets", () => {
+    const light = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, "light", undefined, undefined, "ko");
+    const standard = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, "standard", undefined, undefined, "ko");
+    const full = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, "full", undefined, undefined, "ko");
+    expect(light.length).toBeLessThan(1200);
+    expect(standard.length).toBeLessThan(1800);
+    expect(full.length).toBeLessThan(1800);
+  });
+
+  test("Korean bilingual Standard mode keeps bilingual rule with lean Korean internal prompt", () => {
+    const prompt = getSystemPrompt("Whisperi", ["Tauri", "Groq"], "ko", undefined, "standard", ["ko", "en"], undefined, "ko");
+    expect(prompt).toContain("NEVER translate");
+    expect(prompt).not.toContain("We had a strong quarter");
+  });
+});
+
 describe("language instructions", () => {
   test("bare base codes never fall into the forced generic template", () => {
     // The backend reports ISO 639-1 ("en"), but the registry only has en-US/en-GB.

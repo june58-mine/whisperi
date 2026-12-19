@@ -22,13 +22,9 @@ const PROMPT_VARIANTS: Record<EnhancementIntensity, string> = {
 };
 
 const PROMPT_VARIANTS_KO: Record<EnhancementIntensity, string> = {
-  light: promptData.USER_VISIBLE_PROMPT_LIGHT_KO
-    + "\n\n" + promptData.PUNCTUATION_RESTORATION_PROMPT_KO
-    + "\n\n" + promptData.PUNCTUATION_RESTORATION_LIGHT_RIDER_KO,
-  standard: promptData.PUNCTUATION_RESTORATION_PROMPT_KO
-    + "\n\n" + promptData.USER_VISIBLE_PROMPT_STANDARD_KO,
-  full: promptData.PUNCTUATION_RESTORATION_PROMPT_KO
-    + "\n\n" + promptData.USER_VISIBLE_PROMPT_FULL_KO,
+  light: promptData.USER_VISIBLE_PROMPT_LIGHT_KO,
+  standard: promptData.USER_VISIBLE_PROMPT_STANDARD_KO,
+  full: promptData.USER_VISIBLE_PROMPT_FULL_KO,
 };
 
 /** Select the dedicated Korean prompt presets when Korean is active via output
@@ -65,6 +61,17 @@ const LIGHT_CLEANUP_PROFILE: CleanupProfile = {
   internalPrompt: promptData.LIGHT_INTERNAL_SYSTEM_PROMPT,
   languageInstruction: promptData.LIGHT_LANGUAGE_INSTRUCTION,
   dictionarySuffix: promptData.LIGHT_DICTIONARY_SUFFIX,
+};
+
+const DEFAULT_CLEANUP_PROFILE_KO: CleanupProfile = {
+  internalPrompt: promptData.INTERNAL_SYSTEM_PROMPT_KO,
+  dictionarySuffix: promptData.DICTIONARY_SUFFIX_KO,
+};
+
+const LIGHT_CLEANUP_PROFILE_KO: CleanupProfile = {
+  internalPrompt: promptData.LIGHT_INTERNAL_SYSTEM_PROMPT_KO,
+  languageInstruction: promptData.LIGHT_LANGUAGE_INSTRUCTION_KO,
+  dictionarySuffix: promptData.LIGHT_DICTIONARY_SUFFIX_KO,
 };
 
 export const TEMPERATURE_MAP: Record<EnhancementIntensity, number> = {
@@ -174,10 +181,13 @@ export function getSystemPrompt(
   const hasCustomPrompt = Boolean(customPrompt?.trim());
   const overridePrompt = promptOverrides?.[mode];
   const hasOverridePrompt = !hasCustomPrompt && Boolean(overridePrompt?.trim());
+  const useKorean = shouldUseKoreanPrompts({ language, languagePair, uiLanguage });
   const profile =
-    mode === "light" && !hasCustomPrompt
-      ? LIGHT_CLEANUP_PROFILE
-      : DEFAULT_CLEANUP_PROFILE;
+    hasCustomPrompt
+      ? DEFAULT_CLEANUP_PROFILE
+      : useKorean
+        ? (mode === "light" ? LIGHT_CLEANUP_PROFILE_KO : DEFAULT_CLEANUP_PROFILE_KO)
+        : (mode === "light" ? LIGHT_CLEANUP_PROFILE : DEFAULT_CLEANUP_PROFILE);
   const name = agentName?.trim() || "Assistant";
   // A custom prompt replaces the cleanup instructions, not the infrastructure.
   // Punctuation restoration is infrastructure — like the internal system
@@ -187,7 +197,6 @@ export function getSystemPrompt(
   // last and win on recency if they deliberately suppress punctuation. The
   // Light rider is deliberately omitted: it reconciles with Light's
   // preserve-first body, which a custom prompt has replaced.
-  const useKorean = shouldUseKoreanPrompts({ language, languagePair, uiLanguage });
   const defaultVariant = (useKorean ? PROMPT_VARIANTS_KO : PROMPT_VARIANTS)[mode];
   const userPart = hasCustomPrompt
     ? promptData.PUNCTUATION_RESTORATION_PROMPT + "\n\n" + customPrompt!
