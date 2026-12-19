@@ -114,7 +114,13 @@ mod tests {
 
     #[test]
     fn claude_5_5_family_and_fable_5_1_reject_sampling_params() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"] {
+        for model in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+        ] {
             assert!(is_adaptive_thinking_model(model), "{model}");
         }
     }

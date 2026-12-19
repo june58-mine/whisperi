@@ -36,6 +36,11 @@ export const RETIRED_MODELS: Record<string, Record<string, string>> = {
     // The bare alias is no longer documented; the dated snapshot it pointed
     // to (claude-haiku-4-5-20251001) is past its "not sooner than" date
     "claude-haiku-4-5": "claude-haiku-5-5",
+    // Deprecated 2026-11-23; retiring 2027-01-22
+    "claude-opus-4-5-20251101": "claude-opus-5-5",
+    "claude-opus-4-5": "claude-opus-5-5",
+    // Retired 2026-11-30
+    "claude-sonnet-4-5-20250929": "claude-sonnet-5-5",
   },
   openai: {
     // Shut down 2026-08-10
@@ -64,6 +69,8 @@ export const RETIRED_MODELS: Record<string, Record<string, string>> = {
     "gemini-3.7-flash": "gemini-3.8-flash",
     // Shutting down 2027-05-07
     "gemini-3.1-flash-lite": "gemini-3.5-flash-lite",
+    // Deprecated and auto-routed to gemini-4-carbon effective 2026-12-15
+    "gemini-4-argon": "gemini-4-carbon",
   },
   qwen: {
     // Retiring 2026-10-10
@@ -79,6 +86,13 @@ export const RETIRED_MODELS: Record<string, Record<string, string>> = {
     // Chat-completions audio model; the transcription endpoint serves only
     // voxtral-mini-latest
     "voxtral-small-latest": "voxtral-mini-latest",
+  },
+  deepseek: {
+    // Legacy names retired in favor of DeepSeek-V4.1-Flash alias
+    "deepseek-chat": "deepseek-flash",
+    "deepseek-reasoner": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
   },
 };
 

@@ -72,13 +72,38 @@ describe("retired model migration", () => {
     );
   });
 
+  test("migrates models retired or deprecated by Dec 2026", () => {
+    expect(migrateRetiredModel("gemini", "gemini-4-argon")).toBe("gemini-4-carbon");
+    expect(migrateRetiredModel("anthropic", "claude-opus-4-5-20251101")).toBe(
+      "claude-opus-5-5",
+    );
+    expect(migrateRetiredModel("anthropic", "claude-opus-4-5")).toBe(
+      "claude-opus-5-5",
+    );
+    expect(migrateRetiredModel("anthropic", "claude-sonnet-4-5-20250929")).toBe(
+      "claude-sonnet-5-5",
+    );
+    expect(migrateRetiredModel("deepseek", "deepseek-chat")).toBe("deepseek-flash");
+    expect(migrateRetiredModel("deepseek", "deepseek-v4-flash")).toBe(
+      "deepseek-flash",
+    );
+  });
+
   test("leaves current models untouched", () => {
     expect(migrateRetiredModel("groq", "openai/gpt-oss-120b")).toBeNull();
     expect(migrateRetiredModel("openai", "gpt-5.6-sol")).toBeNull();
     expect(migrateRetiredModel("openai", "gpt-6.1-terra")).toBeNull();
+    expect(migrateRetiredModel("openai", "gpt-6.3-astra")).toBeNull();
+    expect(migrateRetiredModel("openai", "gpt-6.2-sol")).toBeNull();
     expect(migrateRetiredModel("anthropic", "claude-opus-5")).toBeNull();
     expect(migrateRetiredModel("anthropic", "claude-opus-5-5")).toBeNull();
+    expect(migrateRetiredModel("anthropic", "claude-fable-5-2")).toBeNull();
     expect(migrateRetiredModel("gemini", "gemini-3.1-pro-preview")).toBeNull();
+    expect(migrateRetiredModel("gemini", "gemini-helium")).toBeNull();
+    expect(migrateRetiredModel("gemini", "gemini-4-neon")).toBeNull();
+    expect(migrateRetiredModel("gemini", "gemini-4-carbon")).toBeNull();
+    expect(migrateRetiredModel("qwen", "qwen4-max")).toBeNull();
+    expect(migrateRetiredModel("mistral", "voxtral-mini-transcribe-3-0")).toBeNull();
   });
 
   test("leaves unknown providers and free-form OpenRouter ids untouched", () => {

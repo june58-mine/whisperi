@@ -325,7 +325,15 @@ mod tests {
 
     #[test]
     fn openai_gpt_5_and_6_requests_carry_no_temperature() {
-        for model in ["gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.2"] {
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6-astra",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-5.6-terra",
+            "gpt-5.2",
+        ] {
             assert!(body(model, None, OPENAI_BASE_URL).get("temperature").is_none(), "{model}");
             let responses = serde_json::to_value(build_responses_request(
                 model,
