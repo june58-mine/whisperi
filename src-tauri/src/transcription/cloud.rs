@@ -337,6 +337,91 @@ pub(crate) fn mistral_form_fields(
     fields
 }
 
+/// Maximum WAV chunk size sent per cloud transcription request. Kept comfortably
+/// below Cohere/OpenAI/Groq's 25 MiB multipart request-body limit.
+pub const MAX_CLOUD_WAV_BYTES: usize = 20 * 1024 * 1024;
+
+/// Split an oversized 16-bit PCM WAV into chunks of at most `max_chunk_bytes`
+/// bytes each, preferring low-energy boundaries within the last up-to-10s of
+/// each chunk so words aren't cut in half.
+pub fn split_wav_for_cloud(wav_bytes: &[u8], max_chunk_bytes: usize) -> Result<Vec<Vec<u8>>> {
+    if wav_bytes.len() <= max_chunk_bytes {
+        return Ok(vec![wav_bytes.to_vec()]);
+    }
+
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(wav_bytes))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+    let bytes_per_frame = 2 * channels; // 16-bit PCM
+    let max_frames = max_chunk_bytes.saturating_sub(128) / bytes_per_frame;
+    if max_frames == 0 {
+        anyhow::bail!("max_chunk_bytes ({max_chunk_bytes}) is too small for a WAV chunk");
+    }
+
+    let samples: Vec<i16> = reader
+        .samples::<i16>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let total_frames = samples.len() / channels;
+    if total_frames == 0 {
+        return Ok(vec![wav_bytes.to_vec()]);
+    }
+
+    let window_frames = ((spec.sample_rate as usize) / 10).max(1); // 100ms
+    let search_back_frames = (spec.sample_rate as usize) * 10; // up to 10s
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+
+    while offset < total_frames {
+        let remaining = total_frames - offset;
+        let end = if remaining <= max_frames {
+            total_frames
+        } else {
+            let hard_end = offset + max_frames;
+            let search_start = hard_end
+                .saturating_sub(search_back_frames)
+                .max(offset + max_frames / 2);
+
+            if search_start + window_frames <= hard_end {
+                let mut best_energy = f64::MAX;
+                let mut best_pos = hard_end;
+                let mut pos = search_start;
+                while pos + window_frames <= hard_end {
+                    let s_start = pos * channels;
+                    let s_end = (pos + window_frames) * channels;
+                    let energy: f64 = samples[s_start..s_end]
+                        .iter()
+                        .map(|&s| {
+                            let v = s as f64;
+                            v * v
+                        })
+                        .sum();
+                    if energy <= best_energy {
+                        best_energy = energy;
+                        best_pos = pos + window_frames / 2;
+                    }
+                    pos += window_frames;
+                }
+                best_pos
+            } else {
+                hard_end
+            }
+        };
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+            for &s in &samples[offset * channels..end * channels] {
+                writer.write_sample(s)?;
+            }
+            writer.finalize()?;
+        }
+        chunks.push(cursor.into_inner());
+        offset = end;
+    }
+
+    Ok(chunks)
+}
+
 /// POST a multipart transcription request (audio as `file` plus `fields`)
 /// and parse the JSON response.
 async fn post_transcription(
@@ -1136,5 +1221,79 @@ mod tests {
     fn edge_echo_empty_text() {
         let dict = vec!["Whisperi".to_string()];
         assert_eq!(strip_dictionary_edge_echo("   ", &dict, &[]), "");
+    }
+
+    fn make_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for &s in samples {
+                writer.write_sample(s).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn read_pcm16_wav(bytes: &[u8]) -> Vec<i16> {
+        hound::WavReader::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn split_wav_passes_through_when_within_limit() {
+        let wav = make_pcm16_wav(&vec![1000i16; 16_000], 16_000);
+        let chunks = split_wav_for_cloud(&wav, wav.len()).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], wav);
+    }
+
+    #[test]
+    fn split_wav_preserves_all_samples_and_respects_max_size() {
+        let total = 48_000usize;
+        let samples: Vec<i16> = (0..total).map(|i| (i % 10_000) as i16).collect();
+        let wav = make_pcm16_wav(&samples, 16_000);
+        let max_bytes = 32_000;
+        let chunks = split_wav_for_cloud(&wav, max_bytes).unwrap();
+        assert!(chunks.len() >= 3);
+        let mut reconstructed = Vec::new();
+        for chunk in &chunks {
+            assert!(chunk.len() <= max_bytes, "chunk {} > {}", chunk.len(), max_bytes);
+            reconstructed.extend(read_pcm16_wav(chunk));
+        }
+        assert_eq!(reconstructed, samples);
+    }
+
+    #[test]
+    fn split_wav_prefers_silence_boundary_over_hard_cut() {
+        // 12 seconds at 16kHz: loud tone everywhere except a quiet gap at 8.0s..8.5s.
+        // With max_frames = 10s, the silence-aware splitter should cut inside [8.0s, 8.5s].
+        let sr = 16_000usize;
+        let mut samples = vec![12_000i16; sr * 12];
+        for s in &mut samples[sr * 8..sr * 8 + sr / 2] {
+            *s = 0;
+        }
+        let wav = make_pcm16_wav(&samples, sr as u32);
+        let max_chunk_bytes = 128 + sr * 10 * 2;
+        let chunks = split_wav_for_cloud(&wav, max_chunk_bytes).unwrap();
+        assert_eq!(chunks.len(), 2);
+        let first_len = read_pcm16_wav(&chunks[0]).len();
+        assert!(
+            (sr * 8..=sr * 8 + sr / 2).contains(&first_len),
+            "expected cut in silence gap [128000..=136000], got {first_len}"
+        );
+        assert_eq!(
+            first_len + read_pcm16_wav(&chunks[1]).len(),
+            samples.len()
+        );
     }
 }

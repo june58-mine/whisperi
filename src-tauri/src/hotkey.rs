@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -303,6 +303,90 @@ pub fn exact_tokens_match(tokens: &[KeyToken], pressed_vks: &HashSet<u32>) -> bo
             .all(|&vk| tokens.iter().any(|token| token.matches_vk(vk)))
 }
 
+const PHYSICAL_RELEASE_GRACE: Duration = Duration::from_millis(120);
+
+fn modifier_family_vks(vk: u32) -> &'static [u32] {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => &[0x11, 0xA2, 0xA3],
+        0x12 | 0xA4 | 0xA5 => &[0x12, 0xA4, 0xA5],
+        0x10 | 0xA0 | 0xA1 => &[0x10, 0xA0, 0xA1],
+        0x5B | 0x5C => &[0x5B, 0x5C],
+        _ => &[],
+    }
+}
+
+fn reconcile_physical_state<F>(
+    guard: &mut HookRuntimeState,
+    now: Instant,
+    is_physically_down: F,
+) -> Vec<OutboundEvent>
+where
+    F: Fn(u32) -> bool,
+{
+    if guard.pressed_vks.is_empty() && !guard.active && guard.capture_pressed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut events = Vec::new();
+    let stale_pressed: Vec<u32> = guard
+        .pressed_vks
+        .iter()
+        .copied()
+        .filter(|&k| {
+            guard
+                .pressed_at
+                .get(&k)
+                .is_none_or(|t| now.duration_since(*t) >= PHYSICAL_RELEASE_GRACE)
+                && !is_physically_down(k)
+        })
+        .collect();
+    for k in stale_pressed {
+        guard.pressed_vks.remove(&k);
+        guard.pressed_at.remove(&k);
+    }
+
+    if guard.capturing {
+        let stale_capture: Vec<u32> = guard
+            .capture_pressed
+            .iter()
+            .copied()
+            .filter(|&k| {
+                guard
+                    .pressed_at
+                    .get(&k)
+                    .is_none_or(|t| now.duration_since(*t) >= PHYSICAL_RELEASE_GRACE)
+                    && !is_physically_down(k)
+            })
+            .collect();
+        for k in stale_capture {
+            guard.capture_pressed.remove(&k);
+            guard.capture_swallowed.remove(&k);
+        }
+        if guard.capture_pressed.is_empty() && !guard.capture_peak.is_empty() {
+            let captured = format_captured_vks(&guard.capture_peak);
+            guard.capture_peak.clear();
+            guard.capturing = false;
+            events.push(OutboundEvent::Captured(captured));
+        }
+    } else if guard.active && !all_tokens_pressed(&guard.tokens, &guard.pressed_vks) {
+        guard.active = false;
+        let tainted = std::mem::take(&mut guard.chord_tainted);
+        events.push(OutboundEvent::HotkeyReleased);
+        if !tainted {
+            events.push(OutboundEvent::HotkeyTapped);
+        }
+        if guard.need_win_menu_mask
+            && !guard.pressed_vks.contains(&0x5B)
+            && !guard.pressed_vks.contains(&0x5C)
+        {
+            guard.need_win_menu_mask = false;
+            events.push(OutboundEvent::MaskWinMenu);
+        }
+    }
+
+    events
+}
+
 #[derive(Debug, Default)]
 pub struct HookRuntimeState {
     pub tokens: Vec<KeyToken>,
@@ -311,6 +395,7 @@ pub struct HookRuntimeState {
     pub pressed_vks: HashSet<u32>,
     pub pressed_at: HashMap<u32, Instant>,
     pub active: bool,
+    pub chord_tainted: bool,
     pub need_win_menu_mask: bool,
     pub capture_pressed: HashSet<u32>,
     pub capture_peak: HashSet<u32>,
@@ -331,9 +416,11 @@ struct CapturePayload {
     hotkey: String,
 }
 
+#[derive(Debug)]
 enum OutboundEvent {
     HotkeyPressed,
     HotkeyReleased,
+    HotkeyTapped,
     MaskWinMenu,
     CapturePreview(String),
     Captured(String),
@@ -359,6 +446,9 @@ impl HotkeyManager {
                             }
                             OutboundEvent::HotkeyReleased => {
                                 let _ = app_clone.emit("hotkey-released", ());
+                            }
+                            OutboundEvent::HotkeyTapped => {
+                                let _ = app_clone.emit("hotkey-tapped", ());
                             }
                             OutboundEvent::MaskWinMenu => {
                                 win_hook::send_win_menu_mask_key();
@@ -399,6 +489,7 @@ impl HotkeyManager {
             guard.tokens = parse_shortcut(shortcut);
             guard.enabled = enabled && !guard.tokens.is_empty();
             guard.active = false;
+            guard.chord_tainted = false;
             guard.need_win_menu_mask = false;
             guard.pressed_vks.clear();
             guard.pressed_at.clear();
@@ -409,6 +500,7 @@ impl HotkeyManager {
         if let Ok(mut guard) = self.state.lock() {
             guard.capturing = capturing;
             guard.active = false;
+            guard.chord_tainted = false;
             guard.pressed_vks.clear();
             guard.pressed_at.clear();
             guard.capture_pressed.clear();
@@ -429,6 +521,7 @@ impl HotkeyManager {
             if let Ok(mut guard) = self.state.lock() {
                 was_active = guard.active;
                 guard.active = false;
+                guard.chord_tainted = false;
                 guard.need_win_menu_mask = false;
                 guard.pressed_vks.clear();
                 guard.pressed_at.clear();
@@ -447,8 +540,8 @@ impl HotkeyManager {
 #[cfg(windows)]
 mod win_hook {
     use super::{
-        all_tokens_pressed, exact_tokens_match, format_captured_vks, HookRuntimeState,
-        OutboundEvent,
+        all_tokens_pressed, exact_tokens_match, format_captured_vks, modifier_family_vks,
+        reconcile_physical_state, HookRuntimeState, OutboundEvent,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::SyncSender;
@@ -461,14 +554,15 @@ mod win_hook {
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-        MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, KillTimer,
+        LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     };
 
     const WM_REINSTALL_HOOK: u32 = WM_APP + 1;
     const STALE_VK_GRACE: Duration = Duration::from_millis(500);
+    const WATCHDOG_INTERVAL_MS: u32 = 80;
 
     struct HookContext {
         state: Arc<Mutex<HookRuntimeState>>,
@@ -550,10 +644,21 @@ mod win_hook {
                                 guard.pressed_at.remove(&k);
                             }
                             guard.pressed_vks.insert(vk);
-                            guard.pressed_at.insert(vk, now);
+                            // Preserve initial press timestamp across OS key auto-repeat
+                            // so watchdog physical-key recovery triggers promptly after release.
+                            guard.pressed_at.entry(vk).or_insert(now);
                         } else if is_up {
                             guard.pressed_vks.remove(&vk);
                             guard.pressed_at.remove(&vk);
+                            // Also clear any sibling modifier VK (e.g. LeftCtrl vs VK_CONTROL)
+                            // that is no longer physically down to prevent ghost held keys.
+                            for &sibling in modifier_family_vks(vk) {
+                                if sibling != vk && !is_vk_physically_down(sibling) {
+                                    guard.pressed_vks.remove(&sibling);
+                                    guard.pressed_at.remove(&sibling);
+                                    guard.capture_pressed.remove(&sibling);
+                                }
+                            }
                         }
 
                         if guard.capturing {
@@ -593,20 +698,37 @@ mod win_hook {
                             if guard.active && !all_tokens_pressed(&guard.tokens, &guard.pressed_vks)
                             {
                                 guard.active = false;
+                                let tainted = std::mem::take(&mut guard.chord_tainted);
                                 let _ = ctx.tx.try_send(OutboundEvent::HotkeyReleased);
+                                if !tainted {
+                                    let _ = ctx.tx.try_send(OutboundEvent::HotkeyTapped);
+                                }
                             }
-                            if is_down && !guard.active {
-                                if exact_tokens_match(&guard.tokens, &guard.pressed_vks) {
-                                    guard.active = true;
-                                    if guard.tokens.iter().any(|t| t.is_win()) {
-                                        guard.need_win_menu_mask = true;
+                            if is_down {
+                                if !guard.active {
+                                    if exact_tokens_match(&guard.tokens, &guard.pressed_vks) {
+                                        guard.active = true;
+                                        guard.chord_tainted = false;
+                                        if guard.tokens.iter().any(|t| t.is_win()) {
+                                            guard.need_win_menu_mask = true;
+                                            // Proactively mask Win menu while Win is still held so
+                                            // Windows doesn't open Start Menu and steal focus on release.
+                                            mask_win_release = true;
+                                        }
+                                        let _ = ctx.tx.try_send(OutboundEvent::HotkeyPressed);
                                     }
-                                    let _ = ctx.tx.try_send(OutboundEvent::HotkeyPressed);
+                                } else if !guard.tokens.iter().any(|t| t.matches_vk(vk)) {
+                                    // Extra key pressed while chord is held (e.g. Ctrl+Win+Arrow/D)
+                                    guard.chord_tainted = true;
                                 }
                             } else if is_up && guard.active {
                                 if !all_tokens_pressed(&guard.tokens, &guard.pressed_vks) {
                                     guard.active = false;
+                                    let tainted = std::mem::take(&mut guard.chord_tainted);
                                     let _ = ctx.tx.try_send(OutboundEvent::HotkeyReleased);
+                                    if !tainted {
+                                        let _ = ctx.tx.try_send(OutboundEvent::HotkeyTapped);
+                                    }
                                 }
                             }
 
@@ -616,6 +738,7 @@ mod win_hook {
                             }
                         } else if guard.active {
                             guard.active = false;
+                            guard.chord_tainted = false;
                         }
                     }
 
@@ -661,7 +784,37 @@ mod win_hook {
                     }
                 };
 
+                let timer_id = SetTimer(None, 0, WATCHDOG_INTERVAL_MS, None);
+
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.hwnd.is_invalid() && msg.message == WM_TIMER {
+                        let events = HOOK_CTX.get().and_then(|ctx| {
+                            ctx.state.lock().ok().map(|mut guard| {
+                                let evs = reconcile_physical_state(
+                                    &mut guard,
+                                    Instant::now(),
+                                    is_vk_physically_down,
+                                );
+                                (ctx, evs)
+                            })
+                        });
+                        if let Some((ctx, evs)) = events {
+                            if evs.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    OutboundEvent::HotkeyReleased | OutboundEvent::Captured(_)
+                                )
+                            }) {
+                                log::info!(
+                                    "[Whisperi] Recovered missed key-up via physical key check"
+                                );
+                            }
+                            for ev in evs {
+                                let _ = ctx.tx.try_send(ev);
+                            }
+                        }
+                        continue;
+                    }
                     if msg.hwnd.is_invalid() && msg.message == WM_REINSTALL_HOOK {
                         if let Some(old) = hook.take() {
                             let _ = UnhookWindowsHookEx(old);
@@ -681,6 +834,9 @@ mod win_hook {
                     DispatchMessageW(&msg);
                 }
 
+                if timer_id != 0 {
+                    let _ = KillTimer(None, timer_id);
+                }
                 if let Some(old) = hook.take() {
                     let _ = UnhookWindowsHookEx(old);
                 }
@@ -787,5 +943,93 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(matches!(rx.try_recv(), Ok(OutboundEvent::HotkeyReleased)));
+    }
+
+    #[test]
+    fn watchdog_recovers_missed_ctrl_win_release_and_emits_released_and_tapped() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(200);
+        let mut state = HookRuntimeState {
+            tokens: parse_shortcut("Ctrl+Win"),
+            enabled: true,
+            active: true,
+            need_win_menu_mask: true,
+            pressed_vks: [0xA2, 0x5B].into_iter().collect(),
+            pressed_at: [(0xA2, old), (0x5B, old)].into_iter().collect(),
+            ..Default::default()
+        };
+
+        // Simulate Win key-up lost while Ctrl is still physically held
+        let events = reconcile_physical_state(&mut state, now, |vk| vk == 0xA2);
+        assert!(!state.active);
+        assert!(!state.need_win_menu_mask);
+        assert!(state.pressed_vks.contains(&0xA2));
+        assert!(!state.pressed_vks.contains(&0x5B));
+        assert!(matches!(events.first(), Some(OutboundEvent::HotkeyReleased)));
+        assert!(matches!(events.get(1), Some(OutboundEvent::HotkeyTapped)));
+        assert!(matches!(events.get(2), Some(OutboundEvent::MaskWinMenu)));
+    }
+
+    #[test]
+    fn watchdog_does_not_prune_before_grace_window() {
+        let now = Instant::now();
+        let recent = now - Duration::from_millis(50);
+        let mut state = HookRuntimeState {
+            tokens: parse_shortcut("Ctrl+Win"),
+            enabled: true,
+            active: true,
+            pressed_vks: [0xA2, 0x5B].into_iter().collect(),
+            pressed_at: [(0xA2, recent), (0x5B, recent)].into_iter().collect(),
+            ..Default::default()
+        };
+
+        let events = reconcile_physical_state(&mut state, now, |_| false);
+        assert!(events.is_empty());
+        assert!(state.active);
+        assert_eq!(state.pressed_vks.len(), 2);
+    }
+
+    #[test]
+    fn tainted_ctrl_win_chord_emits_released_but_not_tapped() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(200);
+        let mut state = HookRuntimeState {
+            tokens: parse_shortcut("Ctrl+Win"),
+            enabled: true,
+            active: true,
+            chord_tainted: true,
+            pressed_vks: [0xA2, 0x5B].into_iter().collect(),
+            pressed_at: [(0xA2, old), (0x5B, old)].into_iter().collect(),
+            ..Default::default()
+        };
+
+        let events = reconcile_physical_state(&mut state, now, |_| false);
+        assert!(!state.active);
+        assert!(!state.chord_tainted);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], OutboundEvent::HotkeyReleased));
+    }
+
+    #[test]
+    fn watchdog_finishes_hotkey_capture_when_keyup_is_missed() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(200);
+        let mut state = HookRuntimeState {
+            capturing: true,
+            pressed_vks: [0xA2, 0x5B].into_iter().collect(),
+            pressed_at: [(0xA2, old), (0x5B, old)].into_iter().collect(),
+            capture_pressed: [0xA2, 0x5B].into_iter().collect(),
+            capture_peak: [0xA2, 0x5B].into_iter().collect(),
+            capture_swallowed: [0xA2, 0x5B].into_iter().collect(),
+            ..Default::default()
+        };
+
+        let events = reconcile_physical_state(&mut state, now, |_| false);
+        assert!(!state.capturing);
+        assert!(state.capture_pressed.is_empty());
+        assert!(state.capture_peak.is_empty());
+        assert!(state.capture_swallowed.is_empty());
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], OutboundEvent::Captured(h) if h == "Ctrl+Win"));
     }
 }

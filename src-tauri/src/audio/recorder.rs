@@ -12,6 +12,9 @@ use thiserror::Error;
 /// Target sample rate for whisper.cpp input.
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 
+/// Safety cap to prevent unbounded memory growth if a recording is left running.
+const MAX_RECORDING_DURATION: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Arc handles needed by the audio level emitter thread.
 pub type LevelEmitterHandles = (Arc<AtomicBool>, Arc<Mutex<f32>>, Arc<Mutex<Option<String>>>);
 
@@ -290,7 +293,13 @@ impl AudioRecorder {
             return Err(AudioError::NoSpeech);
         }
 
-        encode_wav(&mono_16k, TARGET_SAMPLE_RATE)
+        let wav = encode_wav(&mono_16k, TARGET_SAMPLE_RATE)?;
+        log::info!(
+            "[Whisperi] Recorded {:.1}s audio ({} bytes WAV)",
+            mono_16k.len() as f64 / TARGET_SAMPLE_RATE as f64,
+            wav.len()
+        );
+        Ok(wav)
     }
 }
 
@@ -441,8 +450,21 @@ fn run_recording_thread(device: &cpal::Device, params: RecordingThreadParams) {
         return;
     }
 
-    // Keep the stream alive until recording is stopped
+    // Keep the stream alive until recording is stopped or the safety cap expires
+    let started = std::time::Instant::now();
     while is_recording.load(Ordering::SeqCst) {
+        if started.elapsed() >= MAX_RECORDING_DURATION {
+            log::warn!(
+                "[Whisperi] Maximum recording duration ({:?}) reached; stopping stream",
+                MAX_RECORDING_DURATION
+            );
+            set_recording_error(
+                &recording_error,
+                "Maximum recording duration (60 minutes) reached".to_string(),
+            );
+            is_recording.store(false, Ordering::SeqCst);
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 

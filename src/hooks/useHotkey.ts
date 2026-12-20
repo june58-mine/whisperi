@@ -36,9 +36,7 @@ export function useHotkey({
     let active = true;
     const unlistenPressed = listen("hotkey-pressed", () => {
       if (!active) return;
-      if (activationModeRef.current === "tap") {
-        onToggleRef.current();
-      } else {
+      if (activationModeRef.current === "push") {
         onPushStartRef.current?.();
       }
     });
@@ -50,10 +48,18 @@ export function useHotkey({
       }
     });
 
+    const unlistenTapped = listen("hotkey-tapped", () => {
+      if (!active) return;
+      if (activationModeRef.current === "tap") {
+        onToggleRef.current();
+      }
+    });
+
     return () => {
       active = false;
       unlistenPressed.then((fn) => fn());
       unlistenReleased.then((fn) => fn());
+      unlistenTapped.then((fn) => fn());
     };
   }, []);
 

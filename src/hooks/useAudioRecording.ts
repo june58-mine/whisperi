@@ -151,9 +151,13 @@ export function useAudioRecording({ onToast }: UseAudioRecordingOptions = {}) {
         settings.agentAliases,
       );
 
+      const transcribeTimeoutMs = Math.max(
+        125_000,
+        Math.ceil(audioData.length / (20 * 1024 * 1024)) * 125_000,
+      );
       const { text: providerText, detectedLanguage } = await withTimeout(
         transcribe(audioData, settings, transcriptionDict),
-        125_000,
+        transcribeTimeoutMs,
         "transcribe",
       );
       console.log("[Whisperi] Transcription:", providerText);

@@ -236,11 +236,14 @@ pub async fn transcribe_cloud(
 ) -> Result<TranscriptionResult, String> {
     // Never log any part of the API key — even a 4-char prefix/suffix can leak
     // into shipped logs or bug reports. Log only whether a key is present.
+    let est_secs = audio_data.len().saturating_sub(44) as f64 / 32_000.0;
     log::info!(
-        "[Whisperi] Transcribing: provider={}, model={}, has_key={}",
+        "[Whisperi] Transcribing: provider={}, model={}, has_key={}, audio={} bytes (~{:.1}s)",
         provider,
         model,
-        !api_key.is_empty()
+        !api_key.is_empty(),
+        audio_data.len(),
+        est_secs
     );
 
     let languages = requested_languages(language.as_deref(), secondary_language.as_deref());
@@ -314,6 +317,33 @@ where
     F: FnMut(Vec<u8>, RequestHints) -> Fut,
     Fut: Future<Output = anyhow::Result<transcription::cloud::CloudTranscription>>,
 {
+    transcribe_cloud_with_request_chunked(
+        audio_data,
+        language,
+        secondary_language,
+        dictionary,
+        protected_terms,
+        supports_dictionary,
+        transcription::cloud::MAX_CLOUD_WAV_BYTES,
+        request,
+    )
+    .await
+}
+
+async fn transcribe_cloud_with_request_chunked<F, Fut>(
+    audio_data: Vec<u8>,
+    language: Option<String>,
+    secondary_language: Option<String>,
+    dictionary: Vec<String>,
+    protected_terms: Vec<String>,
+    supports_dictionary: bool,
+    max_chunk_bytes: usize,
+    mut request: F,
+) -> Result<TranscriptionResult, String>
+where
+    F: FnMut(Vec<u8>, RequestHints) -> Fut,
+    Fut: Future<Output = anyhow::Result<transcription::cloud::CloudTranscription>>,
+{
     // Qwen batch has no vocabulary field: there are no sent hints to echo.
     let dictionary = if supports_dictionary {
         dictionary
@@ -324,36 +354,82 @@ where
         prepare_language_params(language, secondary_language, &dictionary);
     let (_, _, conditioning_prompt) =
         prepare_language_params(primary.clone(), secondary.clone(), &[]);
-    let output = transcription::dictionary_echo::transcribe_with_recovery(
-        audio_data,
-        &dictionary,
-        prompt,
-        conditioning_prompt.clone(),
-        request,
-    )
-    .await
-    .str_err()?;
 
-    // Dictionary membership is not evidence that a word was unspoken. Only
-    // remove language-conditioning echoes here; a dictionary-free retry may
-    // have confirmed a genuinely spoken list, so never strip that list again.
-    let stripped = transcription::cloud::strip_prompt_echo(
-        &output.text,
-        Some(conditioning_prompt.as_str()),
-        &protected_terms,
-    );
-    // Whole-output hallucination phrases (silence artifacts) are blanked; the
-    // frontend's empty-transcription check then skips the result silently.
-    let stripped = if transcription::hallucination::is_known_hallucination(&stripped) {
-        log::info!("[Whisperi] Dropped known hallucination phrase output");
-        String::new()
+    let chunks = transcription::cloud::split_wav_for_cloud(&audio_data, max_chunk_bytes).str_err()?;
+    let (stripped, detected_language) = if chunks.len() == 1 {
+        let output = transcription::dictionary_echo::transcribe_with_recovery(
+            chunks.into_iter().next().unwrap(),
+            &dictionary,
+            prompt,
+            conditioning_prompt.clone(),
+            request,
+        )
+        .await
+        .str_err()?;
+
+        // Dictionary membership is not evidence that a word was unspoken. Only
+        // remove language-conditioning echoes here; a dictionary-free retry may
+        // have confirmed a genuinely spoken list, so never strip that list again.
+        let stripped = transcription::cloud::strip_prompt_echo(
+            &output.text,
+            Some(conditioning_prompt.as_str()),
+            &protected_terms,
+        );
+        // Whole-output hallucination phrases (silence artifacts) are blanked; the
+        // frontend's empty-transcription check then skips the result silently.
+        let stripped = if transcription::hallucination::is_known_hallucination(&stripped) {
+            log::info!("[Whisperi] Dropped known hallucination phrase output");
+            String::new()
+        } else {
+            stripped
+        };
+        (stripped, output.detected_language)
     } else {
-        stripped
+        log::info!(
+            "[Whisperi] Splitting oversized WAV ({:.2} MiB) into {} chunks",
+            audio_data.len() as f64 / (1024.0 * 1024.0),
+            chunks.len()
+        );
+        let mut texts = Vec::new();
+        let mut first_detected = None;
+        let total = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            log::info!(
+                "[Whisperi] Transcribing chunk {}/{} ({:.2} MiB)",
+                idx + 1,
+                total,
+                chunk.len() as f64 / (1024.0 * 1024.0)
+            );
+            let output = transcription::dictionary_echo::transcribe_with_recovery(
+                chunk,
+                &dictionary,
+                prompt.clone(),
+                conditioning_prompt.clone(),
+                &mut request,
+            )
+            .await
+            .str_err()?;
+            if first_detected.is_none() {
+                first_detected = output.detected_language;
+            }
+            let chunk_text = transcription::cloud::strip_prompt_echo(
+                &output.text,
+                Some(conditioning_prompt.as_str()),
+                &protected_terms,
+            );
+            if !chunk_text.trim().is_empty()
+                && !transcription::hallucination::is_known_hallucination(&chunk_text)
+            {
+                texts.push(chunk_text);
+            }
+        }
+        (texts.join(" "), first_detected)
     };
+
     let resolved = resolve_language(
         primary.as_deref(),
         secondary.as_deref(),
-        output.detected_language.as_deref(),
+        detected_language.as_deref(),
         &stripped,
     );
     let pair: Vec<&str> = match (primary.as_deref(), secondary.as_deref()) {
@@ -761,5 +837,47 @@ mod tests {
             Some("ja".to_string())
         );
         assert_eq!(resolve_language(Some("auto"), None, None, ""), None);
+    }
+
+    #[tokio::test]
+    async fn cloud_pipeline_splits_oversized_wav_and_joins_chunks() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for _ in 0..32_000 {
+                writer.write_sample(500i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let wav = cursor.into_inner();
+        let mut responses = VecDeque::from([
+            Ok(cloud_output("first half", Some("en"))),
+            Ok(cloud_output("second half", Some("en"))),
+        ]);
+        let mut calls = 0;
+        let result = transcribe_cloud_with_request_chunked(
+            wav,
+            Some("auto".into()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            34_000,
+            |_, _| {
+                calls += 1;
+                ready(responses.pop_front().unwrap())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.text, "first half second half");
+        assert_eq!(result.detected_language.as_deref(), Some("en"));
     }
 }
